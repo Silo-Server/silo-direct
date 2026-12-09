@@ -1,0 +1,2 @@
+Copied byte for byte from Silo-Server/silo-server internal/playback/testdata/protocol_v3/ at commit 711ac5b53d875f7fc6e8246c00529dcd8d50a653 (the eight *_response.json files).
+Re-copy them from Silo on each wrapper bump and update this line.

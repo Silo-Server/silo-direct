@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://siloserver.org/schemas/silo-direct/contract-v1.schema.json",
+  "title": "Silo Direct Contract V1 JSON Shapes",
+  "description": "The JSON that crosses the silodirect facade: PlanRoute, ProbeRoute, Reading, Comparison, Status and its actions, and the shim-only PlatformState. Readers ignore unknown fields.",
+  "$defs": {
+    "NodeKey": {
+      "type": "string",
+      "pattern": "^nodekey:[0-9a-f]{64}$"
+    },
+    "PlanRoute": {
+      "type": "object",
+      "required": ["plan", "executor", "require_http11"],
+      "properties": {
+        "plan": { "type": "object" },
+        "executor": { "enum": ["gateway", "app"] },
+        "require_http11": { "type": "boolean" }
+      }
+    },
+    "ProbeRoute": {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": { "type": "string", "pattern": "^http://127\\.0\\.0\\.1:[0-9]+/d/[0-9a-f]{32}/api/v2/playback/bandwidth-probe\\?size=[0-9]+&media_transport=direct$" }
+      }
+    },
+    "Reading": {
+      "type": "object",
+      "required": ["class", "kbps", "bytes", "ms", "started_unix_ms", "lanes", "source", "protocol", "lower_bound", "sample_id"],
+      "properties": {
+        "class": { "enum": ["direct", "regular"] },
+        "kbps": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "ms": { "type": "integer", "minimum": 0 },
+        "started_unix_ms": { "type": "integer" },
+        "lanes": { "type": "integer", "minimum": 0 },
+        "source": { "enum": ["manual", "quick", "sample"] },
+        "protocol": { "enum": ["h1", "h2", "h3"] },
+        "lower_bound": { "type": "boolean" },
+        "sample_id": { "type": "string" }
+      }
+    },
+    "ComparedReading": {
+      "allOf": [
+        { "$ref": "#/$defs/Reading" },
+        {
+          "type": "object",
+          "required": ["age_s"],
+          "properties": { "age_s": { "type": "integer", "minimum": 0 } }
+        }
+      ]
+    },
+    "Comparison": {
+      "type": "object",
+      "required": ["comparable", "reason"],
+      "properties": {
+        "direct": { "$ref": "#/$defs/ComparedReading" },
+        "regular": { "$ref": "#/$defs/ComparedReading" },
+        "comparable": { "type": "boolean" },
+        "reason": { "type": "string" }
+      }
+    },
+    "ActionHead": {
+      "type": "object",
+      "required": ["id", "type", "generation"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "type": "string" },
+        "generation": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "EnrollAction": {
+      "allOf": [
+        { "$ref": "#/$defs/ActionHead" },
+        {
+          "type": "object",
+          "required": ["type", "enroll_id", "reason", "node_key", "connection_path"],
+          "properties": {
+            "type": { "const": "enroll" },
+            "enroll_id": { "type": "string", "minLength": 1 },
+            "reason": { "enum": ["missing", "renew", "invalid_token", "connection_path_changed", "key_rotated"] },
+            "node_key": { "$ref": "#/$defs/NodeKey" },
+            "connection_path": { "enum": ["automatic", "direct_only"] }
+          }
+        }
+      ]
+    },
+    "RefreshCapabilityAction": {
+      "allOf": [
+        { "$ref": "#/$defs/ActionHead" },
+        { "type": "object", "properties": { "type": { "const": "refresh_capability" } } }
+      ]
+    },
+    "ReplanAction": {
+      "allOf": [
+        { "$ref": "#/$defs/ActionHead" },
+        {
+          "type": "object",
+          "required": ["type", "plan_id", "media_transport", "require_http11", "reason"],
+          "properties": {
+            "type": { "const": "replan" },
+            "plan_id": { "type": "string", "minLength": 1 },
+            "media_transport": { "const": "regular" },
+            "require_http11": { "type": "boolean" },
+            "reason": { "enum": ["path_lost", "direct_unavailable", "no_path", "udp_slow"] }
+          }
+        }
+      ]
+    },
+    "StopDirectOnlyAction": {
+      "allOf": [
+        { "$ref": "#/$defs/ActionHead" },
+        {
+          "type": "object",
+          "required": ["type", "plan_id"],
+          "properties": {
+            "type": { "const": "stop_direct_only" },
+            "plan_id": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "RegularSampleAction": {
+      "allOf": [
+        { "$ref": "#/$defs/ActionHead" },
+        {
+          "type": "object",
+          "required": ["type", "sample_id", "plan_id", "max_bytes", "max_ms", "require_http11"],
+          "properties": {
+            "type": { "const": "regular_sample" },
+            "sample_id": { "type": "string", "minLength": 1 },
+            "plan_id": { "type": "string", "minLength": 1 },
+            "max_bytes": { "type": "integer", "minimum": 1 },
+            "max_ms": { "type": "integer", "minimum": 1 },
+            "require_http11": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "ReopenPlansAction": {
+      "allOf": [
+        { "$ref": "#/$defs/ActionHead" },
+        {
+          "type": "object",
+          "required": ["type", "plan_ids"],
+          "properties": {
+            "type": { "const": "reopen_plans" },
+            "plan_ids": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        }
+      ]
+    },
+    "Action": {
+      "oneOf": [
+        { "$ref": "#/$defs/EnrollAction" },
+        { "$ref": "#/$defs/RefreshCapabilityAction" },
+        { "$ref": "#/$defs/ReplanAction" },
+        { "$ref": "#/$defs/StopDirectOnlyAction" },
+        { "$ref": "#/$defs/RegularSampleAction" },
+        { "$ref": "#/$defs/ReopenPlansAction" }
+      ]
+    },
+    "Status": {
+      "type": "object",
+      "required": ["generation", "engine", "path", "advice", "advice_reason", "facts", "low_power", "actions"],
+      "properties": {
+        "generation": { "type": "integer", "minimum": 0 },
+        "engine": { "enum": ["off", "starting", "active", "quiet"] },
+        "path": { "enum": ["local", "direct", "direct_mapped", "regular"] },
+        "advice": { "enum": ["direct", "regular"] },
+        "advice_reason": {
+          "enum": ["", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "low_power", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed"]
+        },
+        "facts": { "type": "array", "items": { "enum": ["udp_blocked", "udp_slow", "direct_unavailable"] } },
+        "low_power": { "type": "boolean" },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/Action" } }
+      }
+    },
+    "PlatformState": {
+      "type": "object",
+      "required": ["low_power", "foreground", "background_media", "route_epoch"],
+      "properties": {
+        "low_power": { "type": "boolean" },
+        "foreground": { "type": "boolean" },
+        "background_media": { "type": "boolean" },
+        "route_epoch": { "type": "integer" },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "index", "mtu", "up", "addrs"],
+            "properties": {
+              "name": { "type": "string" },
+              "index": { "type": "integer" },
+              "mtu": { "type": "integer" },
+              "up": { "type": "boolean" },
+              "addrs": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "default_route_interface": { "type": "string" }
+      }
+    }
+  }
+}
