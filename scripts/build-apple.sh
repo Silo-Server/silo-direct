@@ -125,7 +125,10 @@ mkdir -p "$out/$slice"
 out=$(cd "$out" && pwd)
 
 cd "$root"
-CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="$root/scripts/clangwrap.sh" APPLE_SDK=$sdk APPLE_MIN=$min \
+# The SDK and minimum ride in CC, not the environment: Go's build cache keys cgo objects on CC, the CGO_* flags and the
+# compiler's version line, never on what clangwrap.sh reads from the environment. With them outside CC, the four
+# GOOS=ios slices shared one set of cached C objects, and the archive built second carried the first one's platform.
+CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="env APPLE_SDK=$sdk APPLE_MIN=$min $root/scripts/clangwrap.sh" \
 	go build -trimpath -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
 
 flagtext=$(CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch go_link_flags) || {
