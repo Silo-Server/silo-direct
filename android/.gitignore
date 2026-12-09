@@ -1,0 +1,5 @@
+.gradle/
+build/
+local.properties
+# The emulator rows write the mock server's CA here before they build the test APK.
+library/src/androidTest/res/raw/mock_ca.pem

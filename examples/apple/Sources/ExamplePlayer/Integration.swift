@@ -1,0 +1,259 @@
+import AVFoundation
+import Foundation
+import SiloDirect
+
+/// What the example needs to reach a server. In a real app these come from the sign-in; here the build writes them into
+/// Info.plist (ExampleBaseURL, ExampleToken, ExampleItem), so there is no login, browse or settings screen.
+struct ExampleConfig {
+    let baseURL: URL
+    let token: String
+    let itemID: String
+
+    static func fromBundle() -> ExampleConfig? {
+        func value(_ key: String) -> String? { Bundle.main.object(forInfoDictionaryKey: key) as? String }
+        guard let base = value("ExampleBaseURL").flatMap(URL.init(string:)), let token = value("ExampleToken"), let item = value("ExampleItem") else {
+            return nil
+        }
+        return ExampleConfig(baseURL: base, token: token, itemID: item)
+    }
+}
+
+/// What the run saw, written to Documents/example-result.json for the CI job to read.
+struct ExampleResult: Codable {
+    var transport = ""
+    var executor = ""
+    var streamURL = ""
+    var streamProtocol = ""
+    var playedSeconds = 0.0
+    var externalPlaybackAllowed = true
+    /// The protocol URLSession negotiated against the server's regular origin, which advertises `Alt-Svc: h3`.
+    var regularOriginProtocol = ""
+    var actionsSeen: [String] = []
+    var error = ""
+}
+
+/// The integration example: it walks contract v1 in order against a Silo server, and plays the result with AVPlayer.
+///
+/// The numbered steps are the order the contract tells an app to follow. The app keeps its own sign-in, HTTP stack and
+/// player; the bundle sees only the capability document, the enrollment answers and the playback plan.
+@MainActor
+final class Integration {
+    private let config: ExampleConfig
+    private let http = URLSession(configuration: .ephemeral)
+    private(set) var player: AVPlayer?
+    private var result = ExampleResult()
+
+    init(config: ExampleConfig) { self.config = config }
+
+    func run() async -> ExampleResult {
+        do {
+            try await walk()
+        } catch {
+            result.error = "\(error)"
+        }
+        return result
+    }
+
+    private func walk() async throws {
+        // 1. Create one client per server and account. The storage key names both and holds no secret: the node key is
+        //    stored under it, so the same name finds the same key on the next launch.
+        let client = try SiloDirectClient(baseURL: config.baseURL, deviceID: "example-device", storageKey: "\(config.baseURL.absoluteString)|example-account")
+        do {
+            try await playOnce(client)
+        } catch {
+            await client.close()
+            throw error
+        }
+        // 10. Sign-out order: withdraw with the server first (the app's own call), then close the client, then discard the
+        //     app's credentials. The client keeps the node key for this server and account.
+        await client.close()
+    }
+
+    private func playOnce(_ client: SiloDirectClient) async throws {
+        // 2. Fetch the capability document and give it to the client as it is. Tell the client the device's connection
+        //    path (the app's own setting; automatic here).
+        try await client.setCapability(String(decoding: try await get("/api/v2/capabilities/direct-connections"), as: UTF8.self))
+        await client.setConnectionPath(.automatic)
+
+        // 3. Say what the user is about to do. In an app this is the detail screen (`detail`) and the Play tap (`play`);
+        //    the engine starts now, so it is ready when the start request goes out.
+        await client.noteIntent(.play)
+
+        // 4. Act on the actions the client lists until none waits. The first one is `enroll`: call the server's enrollment
+        //    with the node key and connection path the action carries, then answer it.
+        try await actOnActions(client)
+
+        // 5. Ask for the media transport at the moment of the start request. An automatic device gets its answer at once
+        //    and never waits, so the example gives the engine a few seconds to find the direct path first, as the time
+        //    between a detail screen and a Play tap does in an app.
+        await waitForDirectAdvice(client, seconds: 20)
+        let transport = await client.mediaTransport()
+        result.transport = transport.rawValue
+
+        // 6. Start playback with that transport and open the plan the server answers with.
+        let start = try await post("/api/v2/playback/start", ["item_id": config.itemID, "media_transport": transport.rawValue])
+        let plan = try planObject(from: start)
+        let openedPlanID = try planID(in: plan)
+        let route = try await client.openPlan(plan)
+        result.executor = route.executor.rawValue
+        let stream = try streamInfo(in: route.plan)
+        result.streamURL = stream.url.absoluteString
+        result.streamProtocol = stream.protocol
+
+        // 7. Play. A `gateway` plan's URLs are loopback URLs and carry no credential: attach the app's own headers to
+        //    every media request, as the server expects them. The gateway forwards them to the server unchanged.
+        let player = try play(stream.url, executor: route.executor)
+        self.player = player
+        result.externalPlaybackAllowed = player.allowsExternalPlayback
+        result.playedSeconds = try await waitUntilPlaying(player)
+
+        // 8. The app's own stack talks to the server's regular origin. Record the protocol it negotiated: URLSession does
+        //    not use HTTP/3 against an origin that advertises it, so on Apple the regular tier is HTTP/2 or HTTP/1.1.
+        result.regularOriginProtocol = try await negotiatedProtocol()
+
+        // 9. Keep acting on the status while playing, then end: stop the player, then close the plan.
+        try await actOnActions(client)
+        result.actionsSeen += try await client.status().actions.map { "\($0)" }
+        player.pause()
+        await client.closePlan(openedPlanID)
+    }
+
+    // MARK: Actions
+
+    private func actOnActions(_ client: SiloDirectClient) async throws {
+        for _ in 0..<20 {
+            let waiting = try await client.status().actions
+            guard let action = waiting.first else { return }
+            switch action {
+            case .enroll(_, _, let enrollID, _, let nodeKey, let connectionPath):
+                // The action's `reason` is for the app's log. It never goes to the server.
+                do {
+                    let ticket = try await enroll(nodeKey: nodeKey, connectionPath: connectionPath)
+                    try await client.setTicket(enrollID: enrollID, ticket: ticket.ticket, expiresAtUnixMs: ticket.expiresAtUnixMs)
+                } catch let problem as ServerProblem {
+                    try await client.enrollFailed(enrollID: enrollID, code: problem.code)
+                    return
+                }
+            case .refreshCapability:
+                try await client.setCapability(String(decoding: try await get("/api/v2/capabilities/direct-connections"), as: UTF8.self))
+            case .replan, .stopDirectOnly, .regularSample, .reopenPlans, .unknown:
+                // A real app replans, stops, samples or reopens here. The example plays one short stream and has no
+                // network change to react to, so it records the action and leaves it.
+                result.actionsSeen.append("\(action)")
+                return
+            }
+        }
+    }
+
+    private func waitForDirectAdvice(_ client: SiloDirectClient, seconds: Int) async {
+        for _ in 0..<(seconds * 5) {
+            if let status = try? await client.status(), status.advice == "direct" { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    // MARK: Server calls (the app's own HTTP stack)
+
+    private struct Ticket {
+        let ticket: String
+        let expiresAtUnixMs: Int64
+    }
+
+    struct ServerProblem: Error {
+        let code: String
+    }
+
+    private func request(_ path: String, method: String = "GET", body: [String: Any]? = nil) throws -> URLRequest {
+        var request = URLRequest(url: config.baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        request.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("example-device", forHTTPHeaderField: "X-Silo-Device-Id")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return request
+    }
+
+    private func send(_ request: URLRequest) async throws -> Data {
+        let (data, response) = try await http.data(for: request)
+        guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
+            let type = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["type"] as? String
+            throw ServerProblem(code: type?.split(separator: "/").last.map(String.init) ?? "unknown")
+        }
+        return data
+    }
+
+    private func get(_ path: String) async throws -> Data { try await send(request(path)) }
+
+    private func post(_ path: String, _ body: [String: Any]) async throws -> Data { try await send(request(path, method: "POST", body: body)) }
+
+    private func enroll(nodeKey: String, connectionPath: String) async throws -> Ticket {
+        let data = try await post("/api/v2/direct-connections/enrollment", ["node_key": nodeKey, "connection_path": connectionPath])
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let ticket = object["ticket"] as? String,
+              let expires = (object["expires_at"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) })
+        else { throw ServerProblem(code: "enrollment_answer") }
+        return Ticket(ticket: ticket, expiresAtUnixMs: Int64(expires.timeIntervalSince1970 * 1000))
+    }
+
+    // MARK: Plan and playback
+
+    private func planObject(from start: Data) throws -> Data {
+        guard let object = try JSONSerialization.jsonObject(with: start) as? [String: Any], let plan = object["playback_plan"] else {
+            throw ServerProblem(code: "no_playback_plan")
+        }
+        return try JSONSerialization.data(withJSONObject: plan)
+    }
+
+    private func planID(in plan: Data) throws -> String {
+        guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any], let id = object["plan_id"] as? String else {
+            throw ServerProblem(code: "no_plan_id")
+        }
+        return id
+    }
+
+    private func streamInfo(in plan: Data) throws -> (url: URL, protocol: String) {
+        guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any], let stream = object["stream"] as? [String: Any],
+              let url = (stream["url"] as? String).flatMap(URL.init(string:))
+        else { throw ServerProblem(code: "no_stream_url") }
+        return (url, stream["protocol"] as? String ?? "")
+    }
+
+    private func play(_ url: URL, executor: PlanRoute.Executor) throws -> AVPlayer {
+        // AVURLAssetHTTPHeaderFieldsKey is how AVFoundation sends the app's own headers with every playlist, segment and
+        // range request of the asset.
+        let headers = ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"]
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        // AirPlay and other external playback would fetch the loopback URL from another device, where it does not exist.
+        player.allowsExternalPlayback = executor != .gateway
+        player.isMuted = true
+        player.play()
+        return player
+    }
+
+    private func waitUntilPlaying(_ player: AVPlayer) async throws -> Double {
+        for _ in 0..<150 {
+            if player.currentItem?.status == .failed { throw ServerProblem(code: "playback_failed") }
+            let seconds = player.currentTime().seconds
+            if seconds >= 1 { return seconds }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        throw ServerProblem(code: "playback_timeout")
+    }
+
+    // MARK: Protocol record
+
+    private func negotiatedProtocol() async throws -> String {
+        final class Metrics: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+            var name = ""
+            func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+                name = metrics.transactionMetrics.last?.networkProtocolName ?? ""
+            }
+        }
+        let metrics = Metrics()
+        let session = URLSession(configuration: .ephemeral, delegate: metrics, delegateQueue: nil)
+        _ = try await session.data(for: request("/api/v2/health"))
+        return metrics.name
+    }
+}

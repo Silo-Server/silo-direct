@@ -128,7 +128,10 @@ cd "$root"
 # The SDK and minimum ride in CC, not the environment: Go's build cache keys cgo objects on CC, the CGO_* flags and the
 # compiler's version line, never on what clangwrap.sh reads from the environment. With them outside CC, the four
 # GOOS=ios slices shared one set of cached C objects, and the archive built second carried the first one's platform.
+# -trimpath strips the checkout's path from Go's output and -ffile-prefix-map from the C objects' debug info, so two
+# checkouts at different paths build the same bytes. CGO_CFLAGS replaces cgo's default, which is -O2 -g.
 CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="env APPLE_SDK=$sdk APPLE_MIN=$min $root/scripts/clangwrap.sh" \
+	CGO_CFLAGS="-O2 -g -ffile-prefix-map=$root=." \
 	go build -trimpath -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
 
 flagtext=$(CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch go_link_flags) || {

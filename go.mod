@@ -3,7 +3,7 @@ module github.com/Silo-Server/silo-direct
 go 1.27.4
 
 require (
-	github.com/darthShadow/shunpike v0.2.2-0.20261209152657-f6772f84ed7d
+	github.com/darthShadow/shunpike v0.2.2-0.20261209170122-4a2580604700
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 )
 
