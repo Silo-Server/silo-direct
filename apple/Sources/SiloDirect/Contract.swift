@@ -44,9 +44,9 @@ public struct ProbeRoute: Sendable {
 
 /// A finished speed reading. `transport` is the JSON field `class`.
 public struct Reading: Sendable, Equatable {
-    public enum Transport: String, Sendable { case direct, regular }
-    public enum Source: String, Sendable { case manual, quick, sample }
-    public enum HTTPProtocol: String, Sendable { case h1, h2, h3 }
+    public enum Transport: String, Codable, Sendable { case direct, regular }
+    public enum Source: String, Codable, Sendable { case manual, quick, sample }
+    public enum HTTPProtocol: String, Codable, Sendable { case h1, h2, h3 }
 
     public var transport: Transport
     public var kbps: Int64

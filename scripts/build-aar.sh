@@ -56,4 +56,6 @@ cd "$out/android"
 	-PshunpikeGlue="$glue" \
 	-PsilodirectVersion="$version"
 cp -R library/build/repo "$out/repo"
+# The instrumented tests (scripts/run-android-tests.sh) build in this copy and need the same glue.
+echo "$glue" >"$out/glue-dir.txt"
 ls -l "$out/repo/org/siloserver/direct-android/$version/"

@@ -214,8 +214,11 @@ final class Integration {
 
     private func streamInfo(in plan: Data) throws -> (url: URL, protocol: String) {
         guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any], let stream = object["stream"] as? [String: Any],
-              let url = (stream["url"] as? String).flatMap(URL.init(string:))
+              let text = stream["url"] as? String
         else { throw ServerProblem(code: "no_stream_url") }
+        // A gateway plan's URL is absolute. A regular plan's is relative to the API root, as the server sent it.
+        let resolved = text.hasPrefix("/") ? config.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2" + text : text
+        guard let url = URL(string: resolved) else { throw ServerProblem(code: "no_stream_url") }
         return (url, stream["protocol"] as? String ?? "")
     }
 

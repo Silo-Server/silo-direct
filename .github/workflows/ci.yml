@@ -63,6 +63,8 @@ jobs:
           xcodebuild test -scheme SiloDirect -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$RUNNER_TEMP/package-derived"
       - name: Example app, every slice
         run: scripts/build-example-apple.sh "$RUNNER_TEMP/example"
+      - name: Example app on the iOS simulator
+        run: scripts/run-example-apple.sh "$RUNNER_TEMP/example"
       - name: Job summary
         if: always()
         run: |

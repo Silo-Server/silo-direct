@@ -159,7 +159,7 @@ func allActions() []device.Action {
 
 func TestStatusEncodingMatchesTheSchema(t *testing.T) {
 	c, f := newTestClient(t)
-	f.status = device.Status{Generation: 5, Engine: "active", Path: "direct", Advice: "regular", AdviceReason: "no_credential", Facts: []string{"udp_slow"}, Actions: allActions()}
+	f.status = device.Status{Generation: 5, Engine: "active", Path: "direct", Advice: "regular", AdviceReason: "no_credential", Facts: []string{"udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied"}, Actions: allActions()}
 	c.SetConnectionPath("direct_only")
 	out := c.Status()
 	check(t, "Status", []byte(out))

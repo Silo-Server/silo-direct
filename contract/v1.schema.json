@@ -171,7 +171,7 @@
         "advice_reason": {
           "enum": ["", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "low_power", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed"]
         },
-        "facts": { "type": "array", "items": { "enum": ["udp_blocked", "udp_slow", "direct_unavailable"] } },
+        "facts": { "type": "array", "items": { "enum": ["udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied"] } },
         "low_power": { "type": "boolean" },
         "actions": { "type": "array", "items": { "$ref": "#/$defs/Action" } }
       }
