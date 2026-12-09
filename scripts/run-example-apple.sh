@@ -2,14 +2,14 @@
 # Runs the Apple example on an iOS simulator against the mock server and checks what it did.
 #
 # Usage: scripts/run-example-apple.sh OUT_DIR
-#   OUT_DIR  needs derived/ from scripts/build-example-apple.sh (the example's simulator executable is built there); receives
-#            mock/ (the mock server's CA, ready file and log), the assembled ExamplePlayer.app and result.json
+#   OUT_DIR  needs apple/SiloDirectC.xcframework (scripts/build-xcframework.sh); receives build/ (the example built and
+#            wrapped as an app by scripts/sim-app.sh), mock/ (the mock server's CA, ready file and log) and result.json
 #
 # Needs macOS with Xcode and Go. The steps:
 #   1. build and start the mock server (loopback, the host engine advertises 127.0.0.1, which is the simulator's name for the Mac);
 #   2. boot a simulator and install the mock CA as a trusted root (`simctl keychain add-root-cert`);
-#   3. assemble ExamplePlayer.app from the SwiftPM executable: Info.plist with the server, token and item, the package's
-#      resource bundle, an ad-hoc signature;
+#   3. build ExamplePlayer.app from the SwiftPM executable with scripts/sim-app.sh (simulator keychain entitlements, Info.plist
+#      with the server, token and item);
 #   4. install and launch it, wait for Documents/example-result.json;
 #   5. check the result and the mock's log: the plan was direct and played through the gateway, and media reached the server
 #      over the host engine's HTTP/3 server (via=direct), not the HTTPS origin.
@@ -24,12 +24,6 @@ bundle_id=org.siloserver.example
 port=8443
 token=example-token
 item=example-item
-products=$out/derived/Build/Products/Debug-iphonesimulator
-[[ -f $products/ExamplePlayer ]] || {
-	echo "FAIL run-example-apple: $products/ExamplePlayer does not exist: run scripts/build-example-apple.sh first" >&2
-	exit 1
-}
-
 mock_pid=
 udid=
 cleanup() {
@@ -59,43 +53,21 @@ done
 	exit 1
 }
 
-echo "-- boot a simulator and trust the mock CA"
+echo "-- build ExamplePlayer.app"
 udid=$("$root/scripts/pick-simulator.sh" iPhone iOS)
+"$root/scripts/sim-app.sh" "$root/examples/apple" ExamplePlayer "$bundle_id" "$udid" "$out/build" \
+	"Add :NSAppTransportSecurity dict" \
+	"Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" \
+	"Add :NSLocalNetworkUsageDescription string The example looks for your server on the local network." \
+	"Add :ExampleBaseURL string https://127.0.0.1:$port" \
+	"Add :ExampleToken string $token" \
+	"Add :ExampleItem string $item"
+app=$(cat "$out/build/app.path")
+
+echo "-- boot a simulator and trust the mock CA"
 xcrun simctl boot "$udid" 2>/dev/null || true
 xcrun simctl bootstatus "$udid" -b >/dev/null
 xcrun simctl keychain "$udid" add-root-cert "$out/mock/ca.pem"
-
-echo "-- assemble ExamplePlayer.app"
-app=$out/ExamplePlayer.app
-rm -rf "$app"
-mkdir -p "$app"
-cp "$products/ExamplePlayer" "$app/ExamplePlayer"
-for resources in "$products"/*.bundle; do
-	[[ -e $resources ]] && cp -R "$resources" "$app/"
-done
-plist=$app/Info.plist
-/usr/libexec/PlistBuddy -c "Clear dict" "$plist" 2>/dev/null || true
-set_plist() { /usr/libexec/PlistBuddy -c "$1" "$plist"; }
-set_plist "Add :CFBundleIdentifier string $bundle_id"
-set_plist "Add :CFBundleExecutable string ExamplePlayer"
-set_plist "Add :CFBundleName string ExamplePlayer"
-set_plist "Add :CFBundlePackageType string APPL"
-set_plist "Add :CFBundleVersion string 1"
-set_plist "Add :CFBundleShortVersionString string 1"
-set_plist "Add :MinimumOSVersion string 18.0"
-set_plist "Add :CFBundleSupportedPlatforms array"
-set_plist "Add :CFBundleSupportedPlatforms:0 string iPhoneSimulator"
-set_plist "Add :UIDeviceFamily array"
-set_plist "Add :UIDeviceFamily:0 integer 1"
-set_plist "Add :UILaunchScreen dict"
-# Loopback HTTP for the gateway's URLs (contract/v1.md, "Platform Setup"), and the Local Network permission text.
-set_plist "Add :NSAppTransportSecurity dict"
-set_plist "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true"
-set_plist "Add :NSLocalNetworkUsageDescription string The example looks for your server on the local network."
-set_plist "Add :ExampleBaseURL string https://127.0.0.1:$port"
-set_plist "Add :ExampleToken string $token"
-set_plist "Add :ExampleItem string $item"
-codesign --force --sign - "$app"
 
 echo "-- install and launch"
 xcrun simctl uninstall "$udid" "$bundle_id" 2>/dev/null || true

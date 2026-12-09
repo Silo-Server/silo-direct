@@ -139,7 +139,10 @@ data class Status(
     val advice: String,
     /** Empty, or why [advice] is regular. */
     val adviceReason: String,
-    /** `udp_blocked`, `udp_slow` and `direct_unavailable` while each holds. For the app's own UI and logs. */
+    /**
+     * `udp_blocked`, `udp_slow` and `direct_unavailable` while each holds, and `local_network_denied` when the OS refused a send
+     * to the local network. For the app's own UI and logs.
+     */
     val facts: List<String>,
     val lowPower: Boolean,
     val actions: List<Action>,

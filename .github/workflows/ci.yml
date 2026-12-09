@@ -54,13 +54,8 @@ jobs:
         run: scripts/check-glue.sh
       - name: XCFramework
         run: scripts/build-xcframework.sh "$RUNNER_TEMP/xcframework"
-      - name: Package tests on the iOS simulator
-        working-directory: apple
-        run: |
-          udid=$("$GITHUB_WORKSPACE/scripts/pick-simulator.sh" iPhone iOS)
-          echo "simulator $udid"
-          xcodebuild -list
-          xcodebuild test -scheme SiloDirect -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$RUNNER_TEMP/package-derived"
+      - name: Key store and client checks on the iOS simulator
+        run: scripts/run-apple-checks.sh "$RUNNER_TEMP/checks"
       - name: Example app, every slice
         run: scripts/build-example-apple.sh "$RUNNER_TEMP/example"
       - name: Example app on the iOS simulator
@@ -70,5 +65,5 @@ jobs:
         run: |
           {
             echo "### Apple package"
-            echo "- The key store tests ran on the iOS simulator only. On macOS the data protection keychain needs a signed, provisioned process, so the package is built for macOS and its key store test is not run: a gap."
+            echo "- The key store checks ran on the iOS simulator only. On macOS the data protection keychain needs a signed, provisioned process, so the package is built for macOS and its key store checks are not run: a gap."
           } >> "$GITHUB_STEP_SUMMARY"

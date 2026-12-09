@@ -35,8 +35,11 @@ cd "$root/examples/apple"
 for entry in "${slices[@]}"; do
 	IFS='|' read -r name destination folder platform <<<"$entry"
 	echo "-- build the example for $name"
+	# The bundle's simulator slices are arm64 only, so a generic simulator destination must not build x86_64 too.
+	archs=()
+	[[ $name == *-simulator ]] && archs=(ARCHS=arm64 ONLY_ACTIVE_ARCH=NO)
 	xcodebuild build -scheme ExamplePlayer -configuration Debug -destination "$destination" \
-		-derivedDataPath "$out/derived" CODE_SIGNING_ALLOWED=NO -quiet
+		-derivedDataPath "$out/derived" CODE_SIGNING_ALLOWED=NO ${archs[@]+"${archs[@]}"} -quiet
 	products=$out/derived/Build/Products/$folder
 	binary=$products/ExamplePlayer
 	[[ -f $binary ]] || {

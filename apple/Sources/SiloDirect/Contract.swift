@@ -164,7 +164,8 @@ public struct Status: Sendable, Equatable {
     public let advice: String
     /// Empty, or why `advice` is regular.
     public let adviceReason: String
-    /// `udp_blocked`, `udp_slow` and `direct_unavailable` while each holds. For the app's own UI and logs.
+    /// `udp_blocked`, `udp_slow` and `direct_unavailable` while each holds, and `local_network_denied` on Android when the OS
+    /// refused a send to the local network (Apple never reports it). For the app's own UI and logs.
     public let facts: [String]
     public let lowPower: Bool
     public let actions: [Action]
