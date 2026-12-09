@@ -21,14 +21,14 @@ fail_unlike() {
 	}
 }
 
-# check_slice ARCHIVE HEADER PLATFORM ARCH: the archive defines every function the header declares (nm, read once), and a
+# check_slice ARCHIVE HEADER PLATFORM ARCH SDK MIN: the archive defines every function the header declares (nm, read once), and a
 # minimal C program links against it for this slice's SDK and architecture and carries PLATFORM in its build version.
 #
 # A c-archive is not linked by Go's linker, so only this link runs the Apple linker over it: -force_load pulls in every
 # member, so every symbol any member needs from the SDK must resolve here. vtool reads a Mach-O, never an archive, so it
 # reads the linked program.
 check_slice() {
-	local archive=$1 header=$2 platform=$3 arch=$4 got name names syms tmp n=0
+	local archive=$1 header=$2 platform=$3 arch=$4 sdk=$5 min=$6 got name names syms tmp n=0
 	names=$(awk '/^extern / && match($0, /silodirect_[a-z_]+\(/) { print substr($0, RSTART, RLENGTH - 1) }' "$header")
 	[[ -n $names ]] || {
 		echo "FAIL $header declares no silodirect function" >&2
@@ -46,7 +46,7 @@ check_slice() {
 	tmp=$(mktemp -d)
 	printf '#include "libsilodirect.h"\nint main(void) { silodirect_free(0); return 0; }\n' >"$tmp/consumer.c"
 	echo "-- link a C program against $archive (-arch $arch)"
-	"$root/scripts/clangwrap.sh" -arch "$arch" -I "$(dirname "$header")" "$tmp/consumer.c" -Wl,-force_load,"$archive" -o "$tmp/consumer" || {
+	APPLE_SDK=$sdk APPLE_MIN=$min "$root/scripts/clangwrap.sh" -arch "$arch" -I "$(dirname "$header")" "$tmp/consumer.c" -Wl,-force_load,"$archive" -o "$tmp/consumer" || {
 		echo "FAIL $archive: the SDK link failed (the compiler or linker error is above; an undefined symbol names what the archive needs from the SDK)" >&2
 		exit 1
 	}
@@ -91,4 +91,4 @@ cd "$root"
 CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="$root/scripts/clangwrap.sh" APPLE_SDK=$sdk APPLE_MIN=$min \
 	go build -trimpath -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
 
-check_slice "$out/$slice/libsilodirect.a" "$out/$slice/libsilodirect.h" "$platform" "$arch"
+check_slice "$out/$slice/libsilodirect.a" "$out/$slice/libsilodirect.h" "$platform" "$arch" "$sdk" "$min"
