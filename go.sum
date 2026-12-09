@@ -50,8 +50,8 @@ github.com/creachadair/taskgroup v0.14.4 h1:ttR8StLWmYA1O6x96YlTpQLXjKyRpO4RBo+O
 github.com/creachadair/taskgroup v0.14.4/go.mod h1:uhCtIEsa7zpeMAFixddhCYjbJi7e4JMyU7OXUygkSsg=
 github.com/darthShadow/quic-go v0.66.0-shunpike.1 h1:MaXc1j9GBcY5ZFdj/Mm5C12HJZz2sSrpO4dZMtYU4gc=
 github.com/darthShadow/quic-go v0.66.0-shunpike.1/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
-github.com/darthShadow/shunpike v0.2.2-0.20261209170122-4a2580604700 h1:VoDt0kfZ9PlF0xdX+pQsoX5JKFOB5BXBfVGtZascL38=
-github.com/darthShadow/shunpike v0.2.2-0.20261209170122-4a2580604700/go.mod h1:fPlqniq90Cjv8QMkHNpYuorwhwr32eHEyN3TFCVUZr0=
+github.com/darthShadow/shunpike v0.2.2-0.20261209172207-dbb508df1f14 h1:uqjs7qJ/RQKixpCFyXOin0B6Y6kYiXqFfwwBPnmS77c=
+github.com/darthShadow/shunpike v0.2.2-0.20261209172207-dbb508df1f14/go.mod h1:fPlqniq90Cjv8QMkHNpYuorwhwr32eHEyN3TFCVUZr0=
 github.com/darthShadow/tailscale v1.106.1-shunpike.1 h1:arclknBINvAbRz0irBF8Kae3FSRXli9ENVojSfr5DyI=
 github.com/darthShadow/tailscale v1.106.1-shunpike.1/go.mod h1:eVHgu17wdbpt5GNukZWlvV1YKlBt3rn0lguCyab6+t8=
 github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca h1:h1Awca4lQOspNR/2eeo04Ricn5NixDX9mb17WSAgLhQ=

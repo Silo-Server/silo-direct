@@ -33,6 +33,8 @@ tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(unpackGomobil
 android {
     namespace = "org.siloserver.direct"
     compileSdk = 36
+    // Pinned to what the androidcheck image holds, so a build installs nothing into the SDK.
+    buildToolsVersion = "36.0.0"
     ndkVersion = "30.0.16248370"
 
     defaultConfig {

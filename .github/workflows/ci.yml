@@ -59,7 +59,8 @@ jobs:
         run: |
           udid=$("$GITHUB_WORKSPACE/scripts/pick-simulator.sh" iPhone iOS)
           echo "simulator $udid"
-          xcodebuild test -scheme SiloDirect-Package -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$RUNNER_TEMP/package-derived"
+          xcodebuild -list
+          xcodebuild test -scheme SiloDirect -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$RUNNER_TEMP/package-derived"
       - name: Example app, every slice
         run: scripts/build-example-apple.sh "$RUNNER_TEMP/example"
       - name: Job summary

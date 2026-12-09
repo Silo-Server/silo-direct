@@ -121,6 +121,16 @@ public actor SiloDirectClient {
 
     /// Ends the client. The node key stays stored. Closing twice does nothing.
     public func close() { core.close() }
+
+    /// Says whether the app plays a `gateway` plan's media in the background (audio or Picture in Picture). Call it with
+    /// `true` for as long as that plays and with `false` after; otherwise the bundle closes its loopback listener when
+    /// the app leaves the foreground. The state is process-wide, so the call belongs to no client.
+    public static func setBackgroundMedia(_ playing: Bool) { PlatformObserver.shared.setBackgroundMedia(playing) }
+
+    /// Tells the engine that the network changed in a way the OS does not announce. Call it after the user grants the
+    /// Local Network permission, so a Local path the missing permission blocked is tried again. The state is
+    /// process-wide, so the call belongs to no client.
+    public static func reportNetworkChange() { PlatformObserver.shared.reportNetworkChange() }
 }
 
 /// Everything that touches the C library, behind one lock where state is mutable. The actor only gives the calls an owner.

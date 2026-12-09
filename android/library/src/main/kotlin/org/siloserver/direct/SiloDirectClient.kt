@@ -3,6 +3,7 @@ package org.siloserver.direct
 import android.content.Context
 import io.github.darthshadow.shunpike.device.NodeKeyStore
 import io.github.darthshadow.shunpike.device.NodeKeyStoreException
+import io.github.darthshadow.shunpike.device.PlatformObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -141,8 +142,16 @@ class SiloDirectClient(context: Context, baseUrl: String, deviceId: String, stor
         savedKey = key
     }
 
-    private companion object {
-        const val WAIT_MS = 30_000L
+    companion object {
+        private const val WAIT_MS = 30_000L
+
+        /**
+         * Tells the engine that the network changed in a way the OS does not announce. Call it after the user grants the
+         * local network permission, so a Local path the missing permission blocked is tried again. The state is
+         * process-wide, so the call belongs to no client; it does nothing before the first client exists.
+         */
+        @JvmStatic
+        fun reportNetworkChange() = PlatformObserver.reportNetworkChange()
     }
 }
 

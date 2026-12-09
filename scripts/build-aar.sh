@@ -45,8 +45,12 @@ glue=$shunpike/device/android
 	exit 1
 }
 
-rm -rf "$out/repo"
-cd "$root/android"
+# Gradle builds in a copy of android/, so it writes its caches and build folders under OUT_DIR and never into the checkout
+# (a row on the lab host must leave its tree as it found it). Its downloads go to GRADLE_USER_HOME as usual.
+rm -rf "$out/repo" "$out/android"
+cp -R "$root/android" "$out/android"
+rm -rf "$out/android/.gradle" "$out/android/.kotlin" "$out/android/library/build" "$out/android/build"
+cd "$out/android"
 ./gradlew --console=plain --no-daemon :library:publishReleasePublicationToLocalRepository \
 	-PsilodirectAar="$out/gomobile/silodirect.aar" \
 	-PshunpikeGlue="$glue" \
