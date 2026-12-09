@@ -12,7 +12,7 @@ jobs:
   # with the slice's SDK (stock Go building for tvOS is unproven, and a failure there stops the build). Only macOS with
   # Xcode can run this; every other check runs on the lab host.
   apple-link:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
