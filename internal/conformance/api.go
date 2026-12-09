@@ -52,7 +52,9 @@ type API struct {
 // forced-regular control needs; otherwise https may use HTTP/2.
 func NewAPI(req Request, tlsConf *tls.Config, http11 bool) *API {
 	client := func(h1 bool) *http.Client {
-		tr := &http.Transport{TLSClientConfig: tlsConf, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second, ForceAttemptHTTP2: !h1}
+		// Each client gets its own copy: the HTTP/2 transport rewrites NextProtos in the config it is given, which would make the
+		// HTTP/1.1 client offer h2.
+		tr := &http.Transport{TLSClientConfig: tlsConf.Clone(), MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second, ForceAttemptHTTP2: !h1}
 		if h1 {
 			tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 		}
@@ -84,12 +86,14 @@ func (a *API) Close() {
 
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-// Headers returns a copy of the request headers for a media request.
+// Headers returns a copy of the request headers, with the one device ID every request carries: Silo selects the device's Direct state
+// by it, so a start without it plans regular.
 func (a *API) Headers() http.Header {
 	h := http.Header{}
 	for k, v := range a.headers {
 		h.Set(k, v)
 	}
+	h.Set(deviceHeader, deviceID)
 	return h
 }
 
@@ -115,12 +119,12 @@ func (a *API) do(ctx context.Context, method, path string, extra http.Header, bo
 	}
 	res, err := a.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s %s: %s", method, path, redact.Error(err))
+		return fmt.Errorf("%s %s: %s", method, path, redact.Transport(err))
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
 	if err != nil {
-		return fmt.Errorf("%s %s: read body: %s", method, path, redact.Error(err))
+		return fmt.Errorf("%s %s: read body: %s", method, path, redact.Transport(err))
 	}
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		var p struct {
@@ -159,7 +163,7 @@ type Enrollment struct {
 func (a *API) Enroll(ctx context.Context, nodeKey, connectionPath string) (Enrollment, error) {
 	var e Enrollment
 	body := map[string]string{"node_key": nodeKey, "connection_path": connectionPath}
-	err := a.do(ctx, http.MethodPost, enrollmentPath, http.Header{deviceHeader: {deviceID}}, body, &e)
+	err := a.do(ctx, http.MethodPost, enrollmentPath, nil, body, &e)
 	if err == nil && e.Ticket == "" {
 		err = errors.New("enroll: the answer holds no ticket")
 	}

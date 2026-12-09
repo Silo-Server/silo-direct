@@ -285,7 +285,7 @@ func coldPlay(ctx context.Context, c Config, rec *recorder, engine *engineHandle
 		res, err = c.API.http.Do(req)
 	}
 	if err != nil {
-		return fmt.Errorf("first media GET: %s", redact.Error(err))
+		return fmt.Errorf("first media GET: %s", redact.Transport(err))
 	}
 	defer res.Body.Close()
 	rec.with(func(r *Record) { r.FirstMedia = &FirstMedia{AtMS: rec.ms(), Status: res.StatusCode, Route: route} })

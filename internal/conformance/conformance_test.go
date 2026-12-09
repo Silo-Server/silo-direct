@@ -2,6 +2,8 @@ package conformance
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,7 +24,10 @@ const (
 	secretPlan   = "PLANSECRET"
 	secretQuery  = "SECRETQUERY"
 	secretTicket = "TICKETSECRET"
-	session1     = "11111111-1111-4111-8111-111111111111"
+	// secretGateway and secretPath are tokens in a URL path, which a query filter does not remove.
+	secretGateway = "GATEWAYTOKEN"
+	secretPath    = "PATHSECRET"
+	session1      = "11111111-1111-4111-8111-111111111111"
 )
 
 // mock is an httptest stand-in for the Silo routes the driver calls.
@@ -39,9 +44,18 @@ type mock struct {
 	cap     int64
 	release chan struct{}
 	fail500 bool
+	// noDevice lists the API requests that arrived without the device ID.
+	noDevice []string
+	// tlsConf trusts the server when it serves HTTPS with HTTP/2; nil for plain HTTP.
+	tlsConf *tls.Config
 }
 
-func newMock(t *testing.T) *mock {
+func newMock(t *testing.T) *mock { t.Helper(); return newMockServer(t, false) }
+
+// newMockTLS serves HTTPS with HTTP/2, as a real origin does.
+func newMockTLS(t *testing.T) *mock { t.Helper(); return newMockServer(t, true) }
+
+func newMockServer(t *testing.T, useTLS bool) *mock {
 	t.Helper()
 	m := &mock{release: make(chan struct{})}
 	mux := http.NewServeMux()
@@ -128,7 +142,27 @@ func newMock(t *testing.T) *mock {
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write(make([]byte, to-from+1))
 	})
-	m.srv = httptest.NewServer(mux)
+	// Silo selects the device's Direct state by X-Silo-Device-Id: a request without it is refused and noted.
+	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v2/") && r.Header.Get("X-Silo-Device-Id") == "" {
+			m.mu.Lock()
+			m.noDevice = append(m.noDevice, r.Method+" "+r.URL.Path)
+			m.mu.Unlock()
+			http.Error(w, "device header", http.StatusBadRequest)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	if useTLS {
+		srv := httptest.NewUnstartedServer(guarded)
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+		m.srv, m.tlsConf = srv, &tls.Config{RootCAs: pool}
+	} else {
+		m.srv = httptest.NewServer(guarded)
+	}
 	t.Cleanup(func() {
 		select {
 		case <-m.release:
@@ -181,7 +215,7 @@ func (m *mock) request() Request {
 func (m *mock) config(t *testing.T, script []Op, state string) Config {
 	t.Helper()
 	req := m.request()
-	api := NewAPI(req, nil, false)
+	api := NewAPI(req, m.tlsConf, false)
 	t.Cleanup(api.Close)
 	return Config{Request: req, Script: script, StateDir: state, API: api, TicketHeader: "Silo-Signaling-Ticket", NodeKeyString: NodeKeyString}
 }
@@ -207,7 +241,10 @@ type fakeSession struct {
 func (s *fakeSession) Path() string { s.pathCalls.Add(1); return s.path }
 func (s *fakeSession) Do(req *http.Request) (*http.Response, error) {
 	if s.doErr {
-		return nil, &url.Error{Op: "Get", URL: req.URL.String(), Err: errors.New("connection refused")}
+		// A gateway URL carries its token in the path.
+		u := *req.URL
+		u.Path = "/d/" + secretPath + u.Path
+		return nil, &url.Error{Op: "Get", URL: u.String(), Err: errors.New("connection refused")}
 	}
 	return http.DefaultClient.Do(req)
 }
@@ -374,7 +411,7 @@ func TestColdMediaErrorHoldsNoQuery(t *testing.T) {
 // noSecrets fails the test when s holds anything the driver must never print.
 func noSecrets(t *testing.T, s string) {
 	t.Helper()
-	for _, bad := range []string{"HEADERSECRET", secretPlan, secretQuery, secretTicket, "st=", "Bearer"} {
+	for _, bad := range []string{"HEADERSECRET", secretPlan, secretQuery, secretTicket, secretGateway, secretPath, "st=", "Bearer"} {
 		if strings.Contains(s, bad) {
 			t.Errorf("the output holds %q: %s", bad, s)
 		}
@@ -393,16 +430,18 @@ func mustKey(t *testing.T, dir string) []byte {
 // fakeFacade stands in for silodirect.Client: it raises an enroll action until a ticket
 // arrives and returns each plan unchanged, with the executor it is given.
 type fakeFacade struct {
-	mu       sync.Mutex
-	executor string
-	gateway  string // the base URL a gateway plan's media is moved to
-	pending  bool
-	extra    []string // actions the test adds, as JSON
-	tickets  []string
-	readings []string
-	opened   []string
-	closed   atomic.Bool
-	key      []byte
+	mu          sync.Mutex
+	executor    string
+	gateway     string // the base URL a gateway plan's media is moved to
+	gatewayPath string // a path in front of the plan's stream path, as a gateway token is
+	path        string // the path class Status reports; regular when empty
+	pending     bool
+	extra       []string // actions the test adds, as JSON
+	tickets     []string
+	readings    []string
+	opened      []string
+	closed      atomic.Bool
+	key         []byte
 }
 
 func (f *fakeFacade) SetCapability(string) error { return nil }
@@ -424,7 +463,7 @@ func (f *fakeFacade) OpenPlan(plan string) (string, error) {
 	var p map[string]any
 	_ = json.Unmarshal([]byte(plan), &p)
 	if f.executor == "gateway" {
-		p["stream"].(map[string]any)["url"] = f.gateway + "/api/v2/stream/" + session1 + "?st=" + secretQuery
+		p["stream"].(map[string]any)["url"] = f.gateway + f.gatewayPath + "/api/v2/stream/" + session1 + "?st=" + secretQuery
 	}
 	b, _ := json.Marshal(map[string]any{"plan": p, "executor": f.executor, "require_http11": false})
 	return string(b), nil
@@ -443,7 +482,11 @@ func (f *fakeFacade) Status() string {
 	if f.pending {
 		actions = append(actions, `{"id":"a1","type":"enroll","generation":1,"enroll_id":"e1","reason":"missing","node_key":"nodekey:`+strings.Repeat("ab", 32)+`","connection_path":"automatic"}`)
 	}
-	return `{"generation":1,"engine":"active","path":"regular","advice":"regular","advice_reason":"","facts":[],"low_power":false,"actions":[` + strings.Join(actions, ",") + `]}`
+	path := f.path
+	if path == "" {
+		path = "regular"
+	}
+	return `{"generation":1,"engine":"active","path":"` + path + `","advice":"regular","advice_reason":"","facts":[],"low_power":false,"actions":[` + strings.Join(actions, ",") + `]}`
 }
 func (f *fakeFacade) WaitChange(ms int64) (int64, error) {
 	time.Sleep(min(time.Duration(ms), 20) * time.Millisecond)
@@ -609,5 +652,155 @@ func TestPlayRegularSampleActionRecordsAReading(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(f.readings[0]), &r); err != nil || r.Class != "regular" || r.Source != "sample" || r.SampleID != "s1" || r.Bytes != 65536 {
 		t.Errorf("the reading is %s (%v)", f.readings[0], err)
+	}
+}
+
+// A plan the core cannot open leaves its fallback queued: OpenPlan answers plan_not_runnable with the replan action already raised.
+type notRunnableFacade struct {
+	*fakeFacade
+	once sync.Once
+}
+
+func (*notRunnableFacade) MediaTransport() string { return "direct" }
+
+func (n *notRunnableFacade) OpenPlan(plan string) (string, error) {
+	refused := false
+	n.once.Do(func() { refused = true })
+	if refused {
+		n.addAction(`{"id":"a2","type":"replan","generation":2,"plan_id":"plan:direct0001","media_transport":"regular","require_http11":false,"reason":"path_lost"}`)
+		return "", errors.New("plan_not_runnable")
+	}
+	return n.fakeFacade.OpenPlan(plan)
+}
+
+func TestPlayFallbackQueuedDuringTheOpenIsNotLost(t *testing.T) {
+	m := newMock(t)
+	f := &notRunnableFacade{fakeFacade: &fakeFacade{executor: "app", pending: true}}
+	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.8}, {Op: "stop", AtS: 0.8}}, t.TempDir(), f.fakeFacade)
+	cfg.NewFacade = func([]byte, Request) (Facade, error) { return f, nil }
+	rec := RunPlay(context.Background(), cfg)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !rec.Complete || len(m.replans) != 1 || m.replans[0]["failed_plan_id"] != "plan:direct0001" || len(rec.Plans) != 1 || rec.Plans[0].Operation != "replan" {
+		t.Errorf("complete %v (%s), replans %v, plans %+v, want the queued fallback replan after plan_not_runnable", rec.Complete, rec.Error, m.replans, rec.Plans)
+	}
+}
+
+func TestPlayDirectOnlyRefusesARegularPlanAndStops(t *testing.T) {
+	for _, tc := range []struct{ name, path string }{{"no local route", "regular"}, {"a local route covers it", "local"}} {
+		m := newMock(t)
+		f := &fakeFacade{executor: "app", pending: true, path: tc.path}
+		cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f)
+		cfg.Request.ConnectionPath = "direct_only"
+		rec := RunPlay(context.Background(), cfg)
+		f.mu.Lock()
+		opened := len(f.opened)
+		f.mu.Unlock()
+		if tc.path == "local" {
+			if !rec.Complete || rec.BytesRegular == 0 {
+				t.Errorf("%s: record %+v, want a complete run that read regular bytes", tc.name, rec)
+			}
+		} else if rec.Complete || !strings.Contains(rec.Error, "stop_direct_only") || rec.BytesRegular != 0 || opened != 0 {
+			t.Errorf("%s: record %+v with %d plans opened, want an incomplete stop_direct_only run that read no regular bytes", tc.name, rec, opened)
+		}
+	}
+}
+
+func TestEveryRequestCarriesTheDeviceID(t *testing.T) {
+	m := newMock(t)
+	cold := m.config(t, []Op{{Op: "detail", AtS: 0}, {Op: "play", AtS: 0.1}}, t.TempDir())
+	cold.Launcher = &fakeLauncher{path: "none"}
+	RunCold(context.Background(), cold)
+	f := &fakeFacade{executor: "app", pending: true}
+	RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.3}}, t.TempDir(), f))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.noDevice) != 0 {
+		t.Errorf("requests without X-Silo-Device-Id: %v", m.noDevice)
+	}
+	if len(m.starts) != 2 {
+		t.Errorf("%d starts reached the server, want 2", len(m.starts))
+	}
+}
+
+func TestPlayStartupCountsFromThePlayOp(t *testing.T) {
+	m := newMock(t)
+	m.set(func() { m.onStart = func() { time.Sleep(400 * time.Millisecond) } })
+	f := &fakeFacade{executor: "app", pending: true}
+	rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 1.5}}, t.TempDir(), f))
+	if !rec.Complete || rec.StartupS < 0.4 {
+		t.Errorf("startup_s = %v (complete %v), want at least the 0.4 s the start request took", rec.StartupS, rec.Complete)
+	}
+}
+
+func TestPlayThatNeverFillsItsFirstBufferIsIncomplete(t *testing.T) {
+	m := newMock(t)
+	m.set(func() { m.cap = 1000 })
+	f := &fakeFacade{executor: "app", pending: true}
+	rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f))
+	if rec.Complete || !strings.Contains(rec.Error, "first buffer") {
+		t.Errorf("record = %+v, want an incomplete record that says the player never filled its first buffer", rec)
+	}
+}
+
+func TestPlayGatewayReadFailureHoldsNoToken(t *testing.T) {
+	old := maxFetchFailures
+	maxFetchFailures = 2
+	t.Cleanup(func() { maxFetchFailures = old })
+	m := newMock(t)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	gateway := dead.URL
+	dead.Close()
+	f := &fakeFacade{executor: "gateway", gateway: gateway, gatewayPath: "/d/" + secretGateway, pending: true}
+	rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 1}}, t.TempDir(), f))
+	if rec.Complete || !strings.Contains(rec.Error, "media reads keep failing") {
+		t.Fatalf("record = %+v, want an incomplete run from the failed gateway reads", rec)
+	}
+	var b strings.Builder
+	_ = Print(&b, rec)
+	noSecrets(t, b.String())
+}
+
+func TestSampleHonorsRequireHTTP11AndTheClientsKeepTheirOwnTLSConfig(t *testing.T) {
+	m := newMockTLS(t)
+	f := &fakeFacade{executor: "app", pending: true}
+	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.7}, {Op: "stop", AtS: 0.7}}, t.TempDir(), f)
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		f.addAction(`{"id":"a4","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":true}`)
+		f.addAction(`{"id":"a5","type":"regular_sample","generation":3,"sample_id":"s2","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
+	}()
+	RunPlay(context.Background(), cfg)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.readings) != 2 {
+		t.Fatalf("readings = %v, want one per sample", f.readings)
+	}
+	want := map[string]string{"s1": "h1", "s2": "h2"}
+	for _, raw := range f.readings {
+		var r struct {
+			SampleID string `json:"sample_id"`
+			Protocol string `json:"protocol"`
+		}
+		if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Protocol != want[r.SampleID] {
+			t.Errorf("sample %s read over %q, want %q (%v)", r.SampleID, r.Protocol, want[r.SampleID], err)
+		}
+	}
+}
+
+func TestSampleOfAnErrorStatusIsNoReading(t *testing.T) {
+	m := newMock(t)
+	f := &fakeFacade{executor: "app", pending: true}
+	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.8}, {Op: "stop", AtS: 0.8}}, t.TempDir(), f)
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		m.set(func() { m.fail500 = true })
+		f.addAction(`{"id":"a4","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
+	}()
+	RunPlay(context.Background(), cfg)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.readings) != 0 {
+		t.Errorf("an HTTP 500 sample gave readings %v, want none", f.readings)
 	}
 }

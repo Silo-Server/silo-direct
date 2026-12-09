@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,11 +25,12 @@ const (
 	readPiece = 32 << 10
 	// tickEvery is how often the player model's clock moves.
 	tickEvery = 10 * time.Millisecond
-	// maxFetchFailures is how many media requests in a row may fail before the run fails.
-	maxFetchFailures = 50
 	// holdRenew is how often hold_engine says again that play is committed.
 	holdRenew = 10 * time.Second
 )
+
+// maxFetchFailures is how many media requests in a row may fail before the run fails. A var so a test can shorten it.
+var maxFetchFailures = 50
 
 // Facade is the part of the silodirect client the play mode uses. *silodirect.Client
 // implements it; a test passes a fake.
@@ -98,6 +100,8 @@ type playRun struct {
 	playAt  time.Time
 	// cancelRead ends the media request in flight, when a seek or a new plan makes it stale.
 	cancelRead context.CancelFunc
+	// openMu holds one plan open at a time, and lets a replan wait for the open that queued it.
+	openMu sync.Mutex
 }
 
 // RunPlay runs the script through the public facade and the player model.
@@ -225,6 +229,10 @@ func (r *playRun) end(closed *bool) error {
 		})
 	}
 	err := r.failure
+	if err == nil && r.pl != nil && r.pl.wait == "startup" {
+		// No plan ever filled the first buffer; a zero startup_s would read as an instant start.
+		err = errors.New("the player never filled its first buffer")
+	}
 	r.mu.Unlock()
 	st := r.f.Status()
 	r.rec.with(func(c *Record) { c.StatusFinal = json.RawMessage(st) })
@@ -323,6 +331,9 @@ func (r *playRun) enroll(ctx context.Context, a actionDoc) {
 
 // replan asks the server for the regular plan that replaces a plan the core gave up on.
 func (r *playRun) replan(ctx context.Context, a actionDoc) {
+	// The core queues this action while OpenPlan is still running; wait for that open to install the plan it failed on.
+	r.openMu.Lock()
+	r.openMu.Unlock() //nolint:staticcheck // the empty section is the wait
 	r.mu.Lock()
 	info := r.cur.info
 	pos := 0.0
@@ -376,11 +387,18 @@ func (r *playRun) sample(ctx context.Context, a actionDoc) {
 	req.Header = r.api.MediaHeaders(cur.info)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", a.MaxBytes-1))
 	start := time.Now()
-	res, err := r.api.http.Do(req)
+	client := r.api.http
+	if a.RequireHTTP11 {
+		client = r.api.h1
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return
 	}
 	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+		return // an error body is not speed
+	}
 	n, _ := io.Copy(io.Discard, res.Body)
 	ms := max(time.Since(start).Milliseconds(), 1)
 	r.rec.bytes(false, n)
@@ -409,14 +427,36 @@ type readingJSON struct {
 	SampleID      string `json:"sample_id"`
 }
 
+// localRoute reports whether the facade's active route is the local one.
+func (r *playRun) localRoute() bool {
+	var st statusDoc
+	return json.Unmarshal([]byte(r.f.Status()), &st) == nil && st.Path == "local"
+}
+
 // open gives a plan to the facade and makes the result the plan the player reads.
 func (r *playRun) open(plan json.RawMessage, operation string) error {
+	r.openMu.Lock()
+	defer r.openMu.Unlock()
 	info, err := readPlan(plan)
 	if err != nil {
 		return err
 	}
+	if r.c.Request.ConnectionPath == "direct_only" && info.Transport == "regular" && !r.localRoute() {
+		// Rule 5: a direct_only device plays a regular plan only on a URL its local route covers. Silo leaves the refusal to the client.
+		r.rec.action("stop_direct_only", "regular_plan")
+		return errors.New("the plan is regular and no local route covers it on a direct_only device: stop_direct_only")
+	}
 	out, err := r.f.OpenPlan(string(plan))
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "plan_not_runnable") {
+			// The core has queued the fallback for this plan; keep its identity so that replan can act on it.
+			r.mu.Lock()
+			r.plans[info.ID] = string(plan)
+			r.cur = current{info: info, version: r.cur.version + 1}
+			r.stopRead()
+			r.mu.Unlock()
+			return nil
+		}
 		return fmt.Errorf("open plan: %s", redact.Error(err))
 	}
 	var route struct {
@@ -451,6 +491,10 @@ func (r *playRun) open(plan json.RawMessage, operation string) error {
 // play posts the start and runs the player on the plan it gets.
 func (r *playRun) play(ctx context.Context, wg *sync.WaitGroup) error {
 	var err error
+	// The startup clock starts at the play op: the start request and the plan's open count in startup_s.
+	r.mu.Lock()
+	r.pl, r.playAt = newPlayer(), time.Now()
+	r.mu.Unlock()
 	r.f.NoteIntent("play")
 	if r.sess.fileID == "" {
 		if r.sess.fileID, err = r.api.WatchFileID(ctx, r.c.Request.ItemID); err != nil {
@@ -471,9 +515,6 @@ func (r *playRun) play(ctx context.Context, wg *sync.WaitGroup) error {
 	if err := r.open(dec.PlaybackPlan, "start"); err != nil {
 		return err
 	}
-	r.mu.Lock()
-	r.pl, r.playAt = newPlayer(), time.Now()
-	r.mu.Unlock()
 	wg.Go(func() { r.tick(ctx) })
 	wg.Go(func() { r.fetch(ctx) })
 	return nil
@@ -518,7 +559,8 @@ func (r *playRun) fetch(ctx context.Context) {
 			return
 		}
 		want := min(int64(room*bytesPerS), chunkBytes)
-		if want < readPiece {
+		if cur.url == nil || want < readPiece {
+			// No plan is open yet (its fallback is on the way), or the buffer is full.
 			sleep(ctx, tickEvery)
 			continue
 		}
@@ -576,7 +618,7 @@ func (r *playRun) readRange(ctx context.Context, cur current, offset, n int64, b
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, errors.New(redact.Error(err))
+		return 0, errors.New(redact.Transport(err))
 	}
 	defer res.Body.Close()
 	switch {
@@ -607,7 +649,7 @@ func (r *playRun) readRange(ctx context.Context, cur current, offset, n int64, b
 			if errors.Is(err, io.EOF) {
 				return total, nil
 			}
-			return total, err
+			return total, errors.New(redact.Transport(err))
 		}
 	}
 }

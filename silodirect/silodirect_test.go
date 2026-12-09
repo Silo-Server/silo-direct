@@ -628,8 +628,4 @@ func TestPlatformStateMatchesTheSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(t, "PlatformState", b)
-	// The state is process-wide: put it back so a repeated run starts as the first did.
-	t.Cleanup(func() { SetPlatform(`{"low_power":false,"foreground":true,"background_media":false,"route_epoch":0}`) })
-	SetPlatform(string(b))
-	SetPlatform("{")
 }
