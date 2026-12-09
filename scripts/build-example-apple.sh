@@ -31,7 +31,7 @@ slices=(
 	"macos|platform=macOS|Debug|MACOS"
 )
 
-cd "$root/examples/apple"
+cd "$root/examples/apple/ExamplePlayer"
 for entry in "${slices[@]}"; do
 	IFS='|' read -r name destination folder platform <<<"$entry"
 	echo "-- build the example for $name"

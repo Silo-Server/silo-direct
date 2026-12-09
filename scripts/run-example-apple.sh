@@ -55,7 +55,7 @@ done
 
 echo "-- build ExamplePlayer.app"
 udid=$("$root/scripts/pick-simulator.sh" iPhone iOS)
-"$root/scripts/sim-app.sh" "$root/examples/apple" ExamplePlayer "$bundle_id" "$udid" "$out/build" \
+"$root/scripts/sim-app.sh" "$root/examples/apple/ExamplePlayer" ExamplePlayer "$bundle_id" "$udid" "$out/build" \
 	"Add :NSAppTransportSecurity dict" \
 	"Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" \
 	"Add :NSLocalNetworkUsageDescription string The example looks for your server on the local network." \
