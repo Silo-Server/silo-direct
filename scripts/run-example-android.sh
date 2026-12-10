@@ -131,6 +131,7 @@ fi
 echo "-- install and launch"
 adb install -r "$apk"
 adb logcat -c
+launch_time=$(adb shell date +%T.%N | tr -d '\r')
 adb shell am start -n "$package/.MainActivity"
 result=
 for _ in $(seq 1 240); do
@@ -193,18 +194,28 @@ else:
         sys.exit("FAIL the mock server saw no media request on the regular origin:\n" + log)
     print("ok: local_network_denied reported, advice regular, played", result["played_seconds"], "s on the regular path")
 PY
+# A denied run prints its evidence whether or not a check failed: the checks read facts_seen, which keeps a fact that later cleared,
+# so a pass does not say the fact held. The status timeline above has times from the app's start; launch_time is the device clock
+# at that start, and the log lines below carry device clock times.
+if [[ $mode == local-denied ]]; then
+	{
+		echo "-- the app was launched at device time $launch_time"
+		echo "-- the host engine's view of the device (the mock's log: its debug log, registered endpoints, path class and endpoint)"
+		cat "$out/mock/log.txt"
+		echo "-- the drop rules' packet counts, once a second while the app ran (v4 rules, then v6), and the rules now"
+		cat "$out/drop-rule-counts.txt" || true
+		adb shell iptables -S OUTPUT || true
+		adb shell ip6tables -S OUTPUT || true
+		echo "-- the device's addresses and routes"
+		adb shell 'ip -o addr; ip route show table all | head -n 20' || true
+		echo "-- the device engine's debug log (GoLog, the Go side of the app), whole"
+		adb logcat -d | grep -E 'GoLog|magicsock|shunpike|silodirect' | grep -v s_gl | tail -n 3000 || true
+	} >&2
+fi
 if ((status)); then
-	if [[ $mode == local-denied ]]; then
-		echo "-- the host engine's view of the device (the mock's log: registered endpoints, path class and endpoint)" >&2
-		cat "$out/mock/log.txt" >&2
-		echo "-- the drop rule's packet count, once a second while the app ran, and the rules now" >&2
-		cat "$out/drop-rule-counts.txt" >&2 || true
-		adb shell iptables -S OUTPUT >&2 || true
-		adb shell ip6tables -S OUTPUT >&2 || true
-		echo "-- the device's addresses and routes" >&2
-		adb shell 'ip -o addr; ip route show table all | head -n 20' >&2 || true
+	if [[ $mode != local-denied ]]; then
+		echo "-- the app's log lines from the Go side (magicsock, the engine)" >&2
+		adb logcat -d | grep -i -E 'magicsock|GoLog|shunpike|silodirect' | grep -v s_gl | tail -n 400 >&2 || true
 	fi
-	echo "-- the app's log lines from the Go side (magicsock, the engine)" >&2
-	adb logcat -d | grep -i -E 'magicsock|GoLog|shunpike|silodirect' | grep -v s_gl | tail -n 400 >&2 || true
 	exit "$status"
 fi
