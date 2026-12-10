@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -82,7 +83,11 @@ func New(c *Config) (*Client, error) {
 	if n := len(c.DeviceID); n < 1 || n > 128 {
 		return nil, invalid("the device ID is 1 to 128 characters")
 	}
-	dc, err := device.New(device.Config{NodeKey: c.NodeKey})
+	dcfg := device.Config{NodeKey: c.NodeKey}
+	if c.Debug {
+		dcfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	dc, err := device.New(dcfg)
 	if err != nil {
 		return nil, coded(err)
 	}
@@ -109,6 +114,9 @@ type Config struct {
 	BaseURL  string // the saved base URL; https only (rule 8)
 	DeviceID string // the app's X-Silo-Device-Id value
 	NodeKey  []byte // 32-byte node private key from the shim's store; empty makes a new one
+	// Debug writes the engine's debug log (path discovery, endpoints, denied sends) to standard error, which gomobile sends to
+	// logcat on Android. It is for diagnosing a device and holds addresses and node IDs, so an app leaves it off.
+	Debug bool
 }
 
 // SetCapability takes the capability document, as fetched. A document that says

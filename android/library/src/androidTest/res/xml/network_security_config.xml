@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config>
+        <domain includeSubdomains="false">trusted.test</domain>
+        <trust-anchors>
+            <!-- scripts/run-android-tests.sh writes this file from the mock server's trust fixtures. -->
+            <certificates src="@raw/mock_ca" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

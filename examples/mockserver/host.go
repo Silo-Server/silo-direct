@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -38,6 +39,7 @@ type hostConfig struct {
 	advertise  []netip.Addr
 	tls        *tls.Config
 	pin        string
+	engineLog  bool // the engine's debug log goes to the mock's log
 }
 
 // host is the device-core host side: a coordination server with its signaling region, and the host engine that serves media
@@ -79,8 +81,13 @@ func startHost(parent context.Context, cfg hostConfig) (*host, error) {
 	go func() { _ = srv.Run(ctx) }()
 	go func() { _ = dir.Run(ctx) }()
 
+	var logger *slog.Logger // nil discards
+	if cfg.engineLog {
+		logger = slog.New(slog.NewTextHandler(log.Writer(), &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
 	ready := make(chan struct{})
 	eng, err := engine.New(ctx, engine.Config{
+		Logger:        logger,
 		PrivateKey:    engine.NodePrivateFromBytes(key.NewNode().Raw32()),
 		Port:          cfg.enginePort,
 		StaticNetwork: true,
@@ -139,6 +146,7 @@ func (h *host) keep(ctx context.Context) {
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	seen := map[protocol.NodeKey]string{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -150,6 +158,20 @@ func (h *host) keep(ctx context.Context) {
 		case <-tick.C:
 			h.publish(ctx)
 			feed()
+			h.logPaths(seen)
+		}
+	}
+}
+
+// logPaths writes one log line each time the host engine's view of a device changes: the endpoints the device registered, and
+// the path class and endpoint the engine observes. A run that fails on the device then shows which address a direct path used.
+func (h *host) logPaths(seen map[protocol.NodeKey]string) {
+	for _, p := range h.dir.Devices() {
+		path := h.eng.Path(p.NodeKey)
+		line := fmt.Sprintf("path=%s endpoint=%s registered=%v", path.Class, path.Endpoint, p.Endpoints)
+		if seen[p.NodeKey] != line {
+			seen[p.NodeKey] = line
+			log.Printf("mockserver: device %s %s", p.NodeKey.String()[:16], line)
 		}
 	}
 }

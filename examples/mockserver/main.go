@@ -5,7 +5,7 @@
 // It is a test fixture: one account, one item, one media file, one bearer token, and a CA made at start that the example
 // trusts. It checks no password and keeps nothing between runs.
 //
-//	mockserver -out DIR [-port 8443] [-engine-port 8444] [-advertise 10.0.2.2,127.0.0.1] [-token T] [-item ID]
+//	mockserver -out DIR [-port 8443] [-engine-port 8444] [-advertise 10.0.2.2,127.0.0.1] [-token T] [-item ID] [-engine-log]
 //
 // -out receives ca.pem (the certificate authority the app must trust) and ready.json (what a script needs to configure the
 // app: the port, the TLS pin, the token and the item). The server writes ready.json when it is serving.
@@ -39,7 +39,15 @@ func main() {
 	advertise := flag.String("advertise", "10.0.2.2,127.0.0.1", "comma-separated addresses the host engine tells devices to dial: 10.0.2.2 is the Android emulator's name for this machine, 127.0.0.1 the iOS simulator's")
 	token := flag.String("token", "example-token", "the bearer token the API and the media routes accept")
 	item := flag.String("item", "example-item", "the one item the server can play")
+	engineLog := flag.Bool("engine-log", false, "write the host engine's debug log (magicsock's discovery and path lines) to the log")
+	fixtures := flag.String("trust-fixtures", "", "write the certificates of the Android trust test to this folder and exit")
 	flag.Parse()
+	if *fixtures != "" {
+		if err := writeTrustFixtures(*fixtures); err != nil {
+			log.Fatalf("mockserver: %v", err)
+		}
+		return
+	}
 	if *out == "" {
 		log.Fatal("mockserver: -out is required")
 	}
@@ -67,7 +75,7 @@ func main() {
 		log.Fatalf("mockserver: %v", err)
 	}
 
-	host, err := startHost(ctx, hostConfig{enginePort: uint16(*enginePort), advertise: addrs, tls: pki.serverTLS(), pin: pki.pin})
+	host, err := startHost(ctx, hostConfig{enginePort: uint16(*enginePort), advertise: addrs, tls: pki.serverTLS(), pin: pki.pin, engineLog: *engineLog})
 	if err != nil {
 		log.Fatalf("mockserver: %v", err)
 	}

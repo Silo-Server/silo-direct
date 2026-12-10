@@ -1,0 +1,6 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+# scripts/run-example-android.sh writes the mock server's CA here before it builds.
+app/src/main/res/raw/mock_ca.pem

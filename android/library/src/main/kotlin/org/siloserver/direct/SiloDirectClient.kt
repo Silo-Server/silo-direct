@@ -23,10 +23,19 @@ import silodirect.Silodirect
  * (1 to 1024 bytes of UTF-8, no secrets). The device's node key is stored under it, so the same name always finds the
  * same key, and the key survives [close].
  *
+ * [debugLog] writes the engine's debug log (path discovery, endpoints, denied sends) to logcat under the tag GoLog. It is for
+ * diagnosing a device; the lines hold addresses and node IDs, so leave it off in a release.
+ *
  * The calls are safe from any thread. A call that waits on the network is a suspend function; cancelling it does not
  * stop the wait, only the caller's interest in the answer.
  */
-class SiloDirectClient(context: Context, baseUrl: String, deviceId: String, storageKey: String) : AutoCloseable {
+class SiloDirectClient @JvmOverloads constructor(
+    context: Context,
+    baseUrl: String,
+    deviceId: String,
+    storageKey: String,
+    debugLog: Boolean = false,
+) : AutoCloseable {
     private val go: GoClient
     private val keys: NodeKeyStore
     private var savedKey: ByteArray
@@ -51,6 +60,7 @@ class SiloDirectClient(context: Context, baseUrl: String, deviceId: String, stor
             it.baseURL = baseUrl
             it.deviceID = deviceId
             it.nodeKey = stored ?: ByteArray(0)
+            it.debug = debugLog
         }
         go = call { Silodirect.new_(config) }
         savedKey = stored ?: ByteArray(0)

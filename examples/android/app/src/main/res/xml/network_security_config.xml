@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The two things the bundle needs from an app (contract/v1.md, "Platform Setup"): cleartext HTTP to 127.0.0.1, where the
+     gateway serves Direct media, and, for this example only, trust in the mock server's CA. A real app drops the
+     trust-anchors block: its server's certificate is already trusted. -->
+<network-security-config>
+    <base-config>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/mock_ca" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
