@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/darthShadow/shunpike v0.2.2-0.20261209183339-6fd7861ddb3e
+	github.com/darthShadow/shunpike v0.2.2-0.20261210130739-4f024643321f
 	github.com/quic-go/quic-go v0.66.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	tailscale.com v1.106.1
@@ -54,7 +54,7 @@ require (
 // A dependency's replace lines do not apply to its consumers, so these two copy the pinned shunpike's go.mod.
 replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.1
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.2
+replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.3
 
 tool (
 	golang.org/x/mobile/cmd/gobind
