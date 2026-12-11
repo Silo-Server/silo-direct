@@ -9,8 +9,9 @@
 # executable that depends on ../../apple the way an app does, so linking it proves each XCFramework slice, the module map's
 # link lines and the package's glue target on that platform. Per slice it checks:
 #   - vtool names the platform the slice is for (an executable of the wrong platform would link and not run).
-# Then `xcodebuild archive` builds the example for iOS as a shipping app does (Release), and the privacy manifest is read from
-# the archive, because the archive is what an app uploads, not the Debug build products.
+# Then `xcodebuild archive` builds the example for iOS as a shipping app does (Release): the archived executable must be an iOS
+# device build, and the privacy manifest is read from the package's resource bundle in that Release build, not the Debug products.
+# (A SwiftPM executable archives without an .app, so the archive holds no bundle; the check below says where it looks instead.)
 set -euo pipefail
 
 out=${1:?usage: build-example-apple.sh OUT_DIR}
@@ -58,13 +59,29 @@ done
 
 echo "-- archive the example for iOS"
 archive=$out/ExamplePlayer.xcarchive
-rm -rf "$archive"
+rm -rf "$archive" "$out/derived-archive"
 xcodebuild archive -scheme ExamplePlayer -configuration Release -destination "generic/platform=iOS" -archivePath "$archive" \
 	-derivedDataPath "$out/derived-archive" CODE_SIGNING_ALLOWED=NO SKIP_INSTALL=NO -quiet
-manifest=$(find "$archive" -name PrivacyInfo.xcprivacy -path '*SiloDirect*' | head -n 1)
+# The archived executable is the Release build for an iOS device.
+shipped=$archive/Products/usr/local/bin/ExamplePlayer
+[[ -f $shipped ]] || {
+	echo "FAIL archive: $shipped does not exist; the archive holds:" >&2
+	find "$archive" -not -path '*/dSYMs/*' | head -n 40 >&2
+	exit 1
+}
+got=$(xcrun vtool -show-build "$shipped" | awk '$1 == "platform" { print $2 }' | sort -u | tr '\n' ' ')
+[[ $got == "IOS " ]] || {
+	echo "FAIL archive: the archived executable's platform is '$got', want 'IOS '" >&2
+	exit 1
+}
+# A SwiftPM executable archives as a bare tool (Products/usr/local/bin), with no .app around it, so the archive itself carries no
+# resource bundle. Xcode builds each package's resource bundle next to the executable in the archive's Release build products for
+# that device (ArchiveIntermediates/.../Release-iphoneos), and an app made from the executable embeds exactly these bundles
+# (scripts/sim-app.sh copies them in). So the manifest is read from there.
+manifest=$(find "$out/derived-archive" -path '*Release-iphoneos*' -path '*SiloDirect*.bundle*' -name PrivacyInfo.xcprivacy | head -n 1)
 [[ -n $manifest ]] || {
-	echo "FAIL archive: no SiloDirect resource bundle with PrivacyInfo.xcprivacy in $archive; its files:" >&2
-	find "$archive" | head -n 80 >&2
+	echo "FAIL archive: the Release iOS build has no SiloDirect resource bundle with PrivacyInfo.xcprivacy; its bundles:" >&2
+	find "$out/derived-archive" -name '*.bundle' | head -n 40 >&2
 	exit 1
 }
 plutil -lint "$manifest"
@@ -75,4 +92,4 @@ for reason in SystemBootTime FileTimestamp; do
 		exit 1
 	}
 done
-echo "ok archive: privacy manifest at ${manifest#"$archive"/}"
+echo "ok archive: Release iOS device build, privacy manifest at ${manifest#"$out"/}"
