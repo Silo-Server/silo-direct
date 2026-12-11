@@ -15,6 +15,10 @@ import UniformTypeIdentifiers
 final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     private static let scheme = "silo-media"
     private let headers: [String: String]
+    // The scheme the asset's URL had: http for a gateway plan's loopback URL, https for the server's own origin. Every URL the
+    // loader is asked for, relative playlist entries included, carries the custom scheme and gets this one back. Set once, before
+    // the delegate is installed.
+    private var realScheme = "http"
     private let session = URLSession(configuration: .ephemeral)
     let queue = DispatchQueue(label: "org.siloserver.example.header-loader")
     private let traceLock = NSLock()
@@ -44,7 +48,8 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
 
     /// An asset that loads through this loader.
     func asset(for url: URL) -> AVURLAsset? {
-        guard let custom = Self.assetURL(for: url) else { return nil }
+        guard let custom = Self.assetURL(for: url), let real = url.scheme else { return nil }
+        realScheme = real
         let asset = AVURLAsset(url: custom)
         asset.resourceLoader.setDelegate(self, queue: queue)
         return asset
@@ -54,7 +59,7 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         guard let url = loadingRequest.request.url, url.scheme == Self.scheme, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return false
         }
-        parts.scheme = "http"
+        parts.scheme = realScheme
         guard let target = parts.url else { return false }
         var request = URLRequest(url: target)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }

@@ -128,6 +128,10 @@ final class Integration {
     /// One native-HLS plan, the second kind of plan a gateway carries: the same walk (start, open, play, close), with the
     /// plan's master playlist as the stream. Its playlists and segments need the app's headers like any other media request.
     private func playHLS(_ client: SiloDirectClient) async throws {
+        // A second play is a new intent: the engine parked when the first plan closed, so it needs the intent and a moment to find
+        // the direct path again, as the first play did. Asking at once gets the regular transport.
+        await client.noteIntent(.play)
+        await waitForDirectAdvice(client, seconds: 20)
         let transport = await client.mediaTransport()
         let start = try await post("/api/v2/playback/start", ["item_id": config.itemID + "-hls", "media_transport": transport.rawValue])
         let plan = try planObject(from: start)
