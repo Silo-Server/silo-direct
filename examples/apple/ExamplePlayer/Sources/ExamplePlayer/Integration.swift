@@ -251,10 +251,20 @@ final class Integration {
     }
 
     private func play(_ url: URL, executor: PlanRoute.Executor) throws -> AVPlayer {
-        // The app's own headers go on every playlist, segment and range request through the header loader (HeaderLoader.swift).
-        let loader = HeaderLoader(headers: ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"])
-        guard let asset = loader.asset(for: url) else { throw ServerProblem(code: "no_stream_url") }
-        loaders.append(loader)
+        let headers = ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"]
+        let asset: AVURLAsset
+        if url.pathExtension == "m3u8" {
+            // HLS: AVFoundation fetches the playlists and every segment itself. A resource loader can answer a segment only with a
+            // redirect, and a redirect carries no header, so this option is the way to put the app's headers on each request.
+            // Apple does not document it as a supported key (contract v1, step 6).
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            // Progressive: the header loader adds the headers through AVFoundation's documented resource loader (HeaderLoader.swift).
+            let loader = HeaderLoader(headers: headers)
+            guard let loaded = loader.asset(for: url) else { throw ServerProblem(code: "no_stream_url") }
+            loaders.append(loader)
+            asset = loaded
+        }
         let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         // AirPlay and other external playback would fetch the loopback URL from another device, where it does not exist.
         player.allowsExternalPlayback = executor != .gateway
@@ -275,7 +285,6 @@ final class Integration {
         for event in item.errorLog()?.events.suffix(4) ?? [] {
             parts.append("log \(event.uri ?? "-") status \(event.errorStatusCode) \(event.errorComment ?? "")")
         }
-        parts.append("loader [\(loaders.last?.trace ?? "")]")
         return parts.joined(separator: " | ")
     }
 
