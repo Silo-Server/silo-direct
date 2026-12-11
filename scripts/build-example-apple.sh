@@ -78,10 +78,14 @@ got=$(xcrun vtool -show-build "$shipped" | awk '$1 == "platform" { print $2 }' |
 # resource bundle. Xcode builds each package's resource bundle next to the executable in the archive's Release build products for
 # that device (ArchiveIntermediates/.../Release-iphoneos), and an app made from the executable embeds exactly these bundles
 # (scripts/sim-app.sh copies them in). So the manifest is read from there.
-manifest=$(find "$out/derived-archive" -path '*Release-iphoneos*' -path '*SiloDirect*.bundle*' -name PrivacyInfo.xcprivacy | head -n 1)
+# find -L: the bundle in BuildProductsPath can be a symlink to the one in UninstalledProducts, and find does not descend a symlink.
+manifest=$(find -L "$out/derived-archive" -path '*Release-iphoneos*' -path '*SiloDirect*.bundle*' -name PrivacyInfo.xcprivacy | head -n 1)
 [[ -n $manifest ]] || {
-	echo "FAIL archive: the Release iOS build has no SiloDirect resource bundle with PrivacyInfo.xcprivacy; its bundles:" >&2
-	find "$out/derived-archive" -name '*.bundle' | head -n 40 >&2
+	echo "FAIL archive: the Release iOS build has no SiloDirect resource bundle with PrivacyInfo.xcprivacy. Each bundle, whether its path is a link, and its files:" >&2
+	while IFS= read -r bundle; do
+		ls -ld "$bundle" >&2
+		find -L "$bundle" | head -n 20 >&2
+	done < <(find "$out/derived-archive" -name '*.bundle' | head -n 20)
 	exit 1
 }
 plutil -lint "$manifest"
