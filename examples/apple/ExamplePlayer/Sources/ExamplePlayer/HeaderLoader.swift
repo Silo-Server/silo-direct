@@ -12,6 +12,11 @@ import UniformTypeIdentifiers
 ///
 /// The example's media is small, so the loader fetches each resource whole and answers the byte range asked for from it. A real
 /// app that plays large files forwards the range as a `Range` header instead.
+///
+/// HLS is different for media segments. AVFoundation needs to load segments itself (to adapt the bit rate), so it rejects data
+/// for a segment of a custom scheme with CoreMediaErrorDomain -12881 ("custom url not redirect") and accepts only a redirect to an
+/// HTTP URL (Apple's header AVAssetResourceLoader.h; an Apple systems engineer in forum thread 113063). So for an HLS asset the
+/// loader serves the playlists as data, and answers each segment with a redirect to its real URL whose request carries the headers.
 final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     private static let scheme = "silo-media"
     private let headers: [String: String]
@@ -19,6 +24,8 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     // loader is asked for, relative playlist entries included, carries the custom scheme and gets this one back. Set once, before
     // the delegate is installed.
     private var realScheme = "http"
+    // True for an HLS asset (its URL names a playlist): its media segments are answered with a redirect, not with data.
+    private var redirectsSegments = false
     private let session = URLSession(configuration: .ephemeral)
     let queue = DispatchQueue(label: "org.siloserver.example.header-loader")
     private let traceLock = NSLock()
@@ -50,6 +57,7 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     func asset(for url: URL) -> AVURLAsset? {
         guard let custom = Self.assetURL(for: url), let real = url.scheme else { return nil }
         realScheme = real
+        redirectsSegments = url.pathExtension == "m3u8"
         let asset = AVURLAsset(url: custom)
         asset.resourceLoader.setDelegate(self, queue: queue)
         return asset
@@ -63,6 +71,15 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         guard let target = parts.url else { return false }
         var request = URLRequest(url: target)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if redirectsSegments, target.pathExtension != "m3u8" {
+            // A media segment: AVFoundation fetches it itself, from the redirect's request.
+            guard let response = HTTPURLResponse(url: target, statusCode: 302, httpVersion: nil, headerFields: nil) else { return false }
+            note("\(target.path): redirected with \(headers.count) headers")
+            loadingRequest.redirect = request
+            loadingRequest.response = response
+            loadingRequest.finishLoading()
+            return true
+        }
         let name = target.path
         let asked = loadingRequest.dataRequest.map { "offset \($0.requestedOffset) length \($0.requestedLength)" } ?? "info only"
         session.dataTask(with: request) { data, response, error in

@@ -116,6 +116,11 @@ if result.get("hls_executor") != "gateway":
 if result.get("hls_played_seconds", 0) < 1:
     sys.exit(f"FAIL hls_played_seconds: {result.get('hls_played_seconds')!r}")
 # The mock answers a media route only with the bearer token, so an HLS request that arrived here carried the app's headers.
+# Every media request that reached the host engine carried the app's bearer token: the segments too, which AVFoundation fetches
+# itself after the loader's redirect.
+unauthenticated = [line for line in log.splitlines() if "via=direct" in line and "auth=false" in line]
+if unauthenticated:
+    sys.exit("FAIL media requests reached the host engine without the app's Authorization header:\n" + "\n".join(unauthenticated))
 if "via=direct kind=hls" not in log:
     sys.exit("FAIL the mock server saw no HLS request over the host engine (via=direct kind=hls):\n" + log)
 print("ok: direct transport, gateway executor, played", result["played_seconds"], "s and the HLS plan", result["hls_played_seconds"], "s; media over the host engine;",

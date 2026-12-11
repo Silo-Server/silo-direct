@@ -173,7 +173,8 @@ func logMedia(via string, next http.Handler) http.Handler {
 			kind = "hls"
 		}
 		if kind != "" {
-			log.Printf("media via=%s kind=%s proto=%s range=%q", via, kind, r.Proto, r.Header.Get("Range"))
+			// auth says whether the app's bearer token arrived: it is what the app attached and the gateway forwarded.
+			log.Printf("media via=%s kind=%s proto=%s range=%q auth=%t", via, kind, r.Proto, r.Header.Get("Range"), r.Header.Get("Authorization") != "")
 		}
 		next.ServeHTTP(w, r)
 	})
