@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -39,7 +38,8 @@ type hostConfig struct {
 	advertise  []netip.Addr
 	tls        *tls.Config
 	pin        string
-	engineLog  bool // the engine's debug log goes to the mock's log
+	regions    []protocol.Region // the signaling regions the netmap names; none means the coordination URL plus /signal
+	lab        *lab              // nil outside -lab
 }
 
 // host is the device-core host side: a coordination server with its signaling region, and the host engine that serves media
@@ -66,7 +66,7 @@ func startHost(parent context.Context, cfg hostConfig) (*host, error) {
 	}
 
 	store := server.NewMemoryStore()
-	srv, err := server.New(server.Options{Store: store, HoldTimeout: time.Second, ReconcileInterval: time.Second})
+	srv, err := server.New(server.Options{Store: store, HoldTimeout: time.Second, ReconcileInterval: time.Second, Regions: cfg.regions})
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("coordination server: %w", err)
@@ -81,13 +81,8 @@ func startHost(parent context.Context, cfg hostConfig) (*host, error) {
 	go func() { _ = srv.Run(ctx) }()
 	go func() { _ = dir.Run(ctx) }()
 
-	var logger *slog.Logger // nil discards
-	if cfg.engineLog {
-		logger = slog.New(slog.NewTextHandler(log.Writer(), &slog.HandlerOptions{Level: slog.LevelDebug}))
-	}
 	ready := make(chan struct{})
 	eng, err := engine.New(ctx, engine.Config{
-		Logger:        logger,
 		PrivateKey:    engine.NodePrivateFromBytes(key.NewNode().Raw32()),
 		Port:          cfg.enginePort,
 		StaticNetwork: true,
@@ -298,6 +293,7 @@ func (h *host) registration(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	h.cfg.lab.noteRegistered(string(p.Ref.Device))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -332,6 +328,7 @@ func (h *host) signal(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	h.cfg.lab.noteSignaled(string(p.Ref.Device))
 	socket, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"derp"}})
 	if err != nil {
 		return

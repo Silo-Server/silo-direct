@@ -23,7 +23,7 @@ let package = Package(
         ),
         // The Keychain checks, run as an app (scripts/run-apple-checks.sh): a package test bundle has no host app, so it has no
         // keychain entitlement. Not a product, so a package that depends on this one never sees it.
-        .executableTarget(name: "KeyChecks", dependencies: ["SiloDirect", "ShunpikeDevice"]),
+        .executableTarget(name: "KeyChecks", dependencies: ["SiloDirect", "ShunpikeDevice", "SiloDirectC"]),
     ],
     // Swift 5 language mode: the client keeps its mutable state behind one lock, which strict concurrency cannot see.
     swiftLanguageModes: [.v5]

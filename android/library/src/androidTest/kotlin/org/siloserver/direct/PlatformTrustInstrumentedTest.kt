@@ -9,8 +9,8 @@ import java.security.cert.CertificateException
 // PlatformTrust asks the platform's trust manager, which applies the test app's network security configuration
 // (androidTest/res/xml/network_security_config.xml): the fixture CA is a trust anchor for trusted.test only. The chains come
 // from the mock server's -trust-fixtures mode (examples/mockserver/trustfixtures.go): a leaf and its CA, joined as DER.
-// A CA that the user installed is not tested: an app targeting API 24 or higher ignores those by default, and the emulator
-// cannot install one without a lock screen.
+// This class calls the check directly, with the fixture chains. LiveInstrumentedTest runs the same cases, and the user-installed
+// CA, through the registration and signaling connections of a real client.
 class PlatformTrustInstrumentedTest {
     private val trust = PlatformTrust()
 

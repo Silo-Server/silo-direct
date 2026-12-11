@@ -23,19 +23,21 @@ import silodirect.Silodirect
  * (1 to 1024 bytes of UTF-8, no secrets). The device's node key is stored under it, so the same name always finds the
  * same key, and the key survives [close].
  *
- * [debugLog] writes the engine's debug log (path discovery, endpoints, denied sends) to logcat under the tag GoLog. It is for
- * diagnosing a device; the lines hold addresses and node IDs, so leave it off in a release.
- *
  * The calls are safe from any thread. A call that waits on the network is a suspend function; cancelling it does not
  * stop the wait, only the caller's interest in the answer.
  */
-class SiloDirectClient @JvmOverloads constructor(
+class SiloDirectClient internal constructor(
     context: Context,
     baseUrl: String,
     deviceId: String,
     storageKey: String,
-    debugLog: Boolean = false,
+    // The instrumented tests read the engine's debug log (each line names the device) and watch the Go client's life.
+    debugLog: Boolean,
+    newGoClient: (GoConfig) -> GoClient,
 ) : AutoCloseable {
+    constructor(context: Context, baseUrl: String, deviceId: String, storageKey: String) :
+        this(context, baseUrl, deviceId, storageKey, false, { config -> call { Silodirect.new_(config) } })
+
     private val go: GoClient
     private val keys: NodeKeyStore
     private var savedKey: ByteArray
@@ -62,10 +64,17 @@ class SiloDirectClient @JvmOverloads constructor(
             it.nodeKey = stored ?: ByteArray(0)
             it.debug = debugLog
         }
-        go = call { Silodirect.new_(config) }
+        go = newGoClient(config)
         savedKey = stored ?: ByteArray(0)
-        persistKey()
-        latest.value = readStatus()
+        try {
+            persistKey()
+            latest.value = readStatus()
+        } catch (e: Exception) {
+            // The client is not handed out, so nothing else can close it: it would keep its goroutines and its place in the
+            // process's client list.
+            runCatching { go.close() }
+            throw e
+        }
         Thread(::watch, "silodirect-wait").apply { isDaemon = true }.start()
     }
 

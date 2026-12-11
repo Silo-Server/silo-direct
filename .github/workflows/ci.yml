@@ -8,36 +8,12 @@ permissions:
   contents: read
 
 jobs:
-  # Builds the C ABI as a c-archive for every Apple slice, tvOS first, then links a minimal C program against each archive
-  # with the slice's SDK (stock Go building for tvOS is unproven, and a failure there stops the build). Only macOS with
-  # Xcode can run this; every other check runs on the lab host.
-  apple-link:
-    runs-on: macos-26
-    timeout-minutes: 30
-    env:
-      GOTOOLCHAIN: local
-      GOWORK: "off"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: tvOS device
-        run: scripts/build-apple.sh tvos-arm64 "$RUNNER_TEMP/slices"
-      - name: tvOS simulator
-        run: scripts/build-apple.sh tvos-arm64-simulator "$RUNNER_TEMP/slices"
-      - name: iOS device
-        run: scripts/build-apple.sh ios-arm64 "$RUNNER_TEMP/slices"
-      - name: iOS simulator
-        run: scripts/build-apple.sh ios-arm64-simulator "$RUNNER_TEMP/slices"
-      - name: macOS
-        run: scripts/build-apple.sh macos-arm64_x86_64 "$RUNNER_TEMP/slices"
-
-  # Packs the slices as an XCFramework, checks the Swift package's copy of shunpike's glue, runs the package's tests on the iOS
-  # simulator, and builds the example app against the package for every slice, so each XCFramework slice, the module map's link
-  # lines and the privacy manifest are proven by a real consumer. One job for all of it: macos-26 runners are slow to assign, and
-  # these steps share the five-slice build. Only macOS with Xcode can run any of it; every other check runs on the lab host.
+  # Builds the C ABI as a c-archive for every Apple slice, tvOS first (stock Go building for tvOS is unproven, and a failure there
+  # stops the build), links a minimal C program against each archive with the slice's SDK, and packs the slices as an XCFramework.
+  # Then it checks the Swift package's copy of shunpike's glue, runs the package's checks on the iOS simulator, and builds the
+  # example app against the package for every slice and archives it, so each XCFramework slice, the module map's link lines and
+  # the privacy manifest are proven by a real consumer. One job for all of it: macos-26 runners are slow to assign, and these
+  # steps share the five-slice build. Only macOS with Xcode can run any of it; every other check runs on the lab host.
   apple-package:
     runs-on: macos-26
     timeout-minutes: 60

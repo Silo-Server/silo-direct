@@ -1,7 +1,6 @@
 package org.siloserver.example
 
 import android.content.Context
-import android.os.SystemClock
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -17,7 +16,9 @@ import org.siloserver.direct.Intent
 import org.siloserver.direct.SiloDirectClient
 import java.net.HttpURLConnection
 import java.net.URL
-import java.time.Instant
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * The integration example: it walks contract v1 in order against a Silo server, and plays the result with Media3.
@@ -39,7 +40,6 @@ class Integration(private val context: Context, private val config: ExampleConfi
         }
         result.putList("actions_seen", actionsSeen)
         result.putList("facts_seen", factsSeen.toList())
-        result.putList("status_timeline", timeline)
         return result
     }
 
@@ -51,7 +51,7 @@ class Integration(private val context: Context, private val config: ExampleConfi
     private suspend fun walk(onPlayer: (ExoPlayer) -> Unit) {
         // 1. Create one client per server and account. The storage key names both and holds no secret: the node key is
         //    stored under it, so the same name finds the same key on the next launch.
-        val client = SiloDirectClient(context, config.baseUrl, DEVICE_ID, "${config.baseUrl}|example-account", debugLog = BuildConfig.EXAMPLE_DEBUG)
+        val client = SiloDirectClient(context, config.baseUrl, DEVICE_ID, "${config.baseUrl}|example-account")
         try {
             playOnce(client, onPlayer)
         } finally {
@@ -90,7 +90,8 @@ class Integration(private val context: Context, private val config: ExampleConfi
         result.put("executor", route.executor.name.lowercase())
         val stream = JSONObject(route.plan).getJSONObject("stream")
         val url = resolve(stream.getString("url"))
-        result.put("stream_url", url)
+        // The URL holds a token (contract v1: never log a gateway URL), so the result says only where it points.
+        result.put("stream_is_loopback", url.startsWith("http://127.0.0.1:"))
         result.put("stream_protocol", stream.optString("protocol"))
 
         // 7. Play. A gateway plan's URLs are loopback URLs and carry no credential: attach the app's own headers to every
@@ -114,7 +115,7 @@ class Integration(private val context: Context, private val config: ExampleConfi
                 is Action.Enroll -> try {
                     // The action's reason is for the app's log. It never goes to the server.
                     val answer = JSONObject(post("/api/v2/direct-connections/enrollment", JSONObject().put("node_key", action.nodeKey).put("connection_path", action.connectionPath)))
-                    val expires = Instant.parse(answer.getString("expires_at")).toEpochMilli()
+                    val expires = parseExpiry(answer.getString("expires_at"))
                     client.setTicket(action.enrollId, answer.getString("ticket"), expires)
                 } catch (problem: ServerProblem) {
                     client.enrollFailed(action.enrollId, problem.code)
@@ -131,27 +132,21 @@ class Integration(private val context: Context, private val config: ExampleConfi
         }
     }
 
-    // The facts are for the app's own UI and logs; the example keeps the ones it saw, and each change of the status with the time it
-    // came, so the CI job can read them. An app watches Status.generation instead of polling.
+    // The facts are for the app's own UI and logs; the example keeps the ones it saw, so the CI job can read them. An app watches
+    // Status.generation instead of polling.
     private val factsSeen = linkedSetOf<String>()
-    private val timeline = mutableListOf<String>()
-    private var lastLine = ""
-    private val begun = SystemClock.elapsedRealtime()
+    private var advice = ""
 
     private fun sample(client: SiloDirectClient) {
         val status = runCatching { client.status() }.getOrNull() ?: return
         factsSeen.addAll(status.facts)
-        val line = "engine=${status.engine} path=${status.path} advice=${status.advice} reason=${status.adviceReason} facts=${status.facts}"
-        if (line != lastLine) {
-            lastLine = line
-            timeline.add("${SystemClock.elapsedRealtime() - begun} ms $line")
-        }
+        advice = status.advice
     }
 
     private suspend fun waitForDirectAdvice(client: SiloDirectClient, seconds: Int) {
         repeat(seconds * 5) {
             sample(client)
-            if (lastLine.contains("advice=direct")) return
+            if (advice == "direct") return
             delay(200)
         }
     }
@@ -159,6 +154,16 @@ class Integration(private val context: Context, private val config: ExampleConfi
     // endregion
 
     // region Server calls (the app's own HTTP stack)
+
+    // The server writes RFC 3339 UTC ("2026-12-11T10:00:00Z", maybe with fractional seconds). java.time needs API 26 and the
+    // example supports API 24, so this reads the seconds with SimpleDateFormat and the fraction by hand.
+    private fun parseExpiry(text: String): Long {
+        val whole = text.substringBefore('.').removeSuffix("Z")
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        val seconds = requireNotNull(format.parse(whole)) { "expires_at does not parse" }.time
+        val fraction = text.substringAfter('.', "").takeWhile { it.isDigit() }.padEnd(3, '0').take(3)
+        return seconds + (fraction.toLongOrNull() ?: 0L)
+    }
 
     class ServerProblem(val code: String) : Exception(code)
 

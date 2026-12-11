@@ -22,9 +22,13 @@ struct ExampleConfig {
 struct ExampleResult: Codable {
     var transport = ""
     var executor = ""
-    var streamURL = ""
+    /// Whether the stream URL is a loopback gateway URL. The URL holds a token (contract v1: never log a gateway URL).
+    var streamIsLoopback = false
     var streamProtocol = ""
     var playedSeconds = 0.0
+    /// The same for the HLS plan: its executor and the seconds it played.
+    var hlsExecutor = ""
+    var hlsPlayedSeconds = 0.0
     var externalPlaybackAllowed = true
     /// The protocol URLSession negotiated against the server's regular origin, which advertises `Alt-Svc: h3`.
     var regularOriginProtocol = ""
@@ -42,6 +46,8 @@ final class Integration {
     private let http = URLSession(configuration: .ephemeral)
     private(set) var player: AVPlayer?
     private var result = ExampleResult()
+    // The loaders outlive the players that use them: an asset holds its resource loader's delegate weakly.
+    private var loaders: [HeaderLoader] = []
 
     init(config: ExampleConfig) { self.config = config }
 
@@ -60,6 +66,7 @@ final class Integration {
         let client = try SiloDirectClient(baseURL: config.baseURL, deviceID: "example-device", storageKey: "\(config.baseURL.absoluteString)|example-account")
         do {
             try await playOnce(client)
+            try await playHLS(client)
         } catch {
             await client.close()
             throw error
@@ -97,7 +104,7 @@ final class Integration {
         let route = try await client.openPlan(plan)
         result.executor = route.executor.rawValue
         let stream = try streamInfo(in: route.plan)
-        result.streamURL = stream.url.absoluteString
+        result.streamIsLoopback = stream.url.host == "127.0.0.1"
         result.streamProtocol = stream.protocol
 
         // 7. Play. A `gateway` plan's URLs are loopback URLs and carry no credential: attach the app's own headers to
@@ -115,6 +122,23 @@ final class Integration {
         try await actOnActions(client)
         result.actionsSeen += try await client.status().actions.map { "\($0)" }
         player.pause()
+        await client.closePlan(openedPlanID)
+    }
+
+    /// One native-HLS plan, the second kind of plan a gateway carries: the same walk (start, open, play, close), with the
+    /// plan's master playlist as the stream. Its playlists and segments need the app's headers like any other media request.
+    private func playHLS(_ client: SiloDirectClient) async throws {
+        let transport = await client.mediaTransport()
+        let start = try await post("/api/v2/playback/start", ["item_id": config.itemID + "-hls", "media_transport": transport.rawValue])
+        let plan = try planObject(from: start)
+        let openedPlanID = try planID(in: plan)
+        let route = try await client.openPlan(plan)
+        result.hlsExecutor = route.executor.rawValue
+        let stream = try streamInfo(in: route.plan)
+        guard stream.protocol == "hls" else { throw ServerProblem(code: "not_an_hls_plan") }
+        let hls = try play(stream.url, executor: route.executor)
+        result.hlsPlayedSeconds = try await waitUntilPlaying(hls)
+        hls.pause()
         await client.closePlan(openedPlanID)
     }
 
@@ -223,10 +247,10 @@ final class Integration {
     }
 
     private func play(_ url: URL, executor: PlanRoute.Executor) throws -> AVPlayer {
-        // AVURLAssetHTTPHeaderFieldsKey is how AVFoundation sends the app's own headers with every playlist, segment and
-        // range request of the asset.
-        let headers = ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"]
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        // The app's own headers go on every playlist, segment and range request through the header loader (HeaderLoader.swift).
+        let loader = HeaderLoader(headers: ["Authorization": "Bearer \(config.token)", "X-Silo-Device-Id": "example-device"])
+        guard let asset = loader.asset(for: url) else { throw ServerProblem(code: "no_stream_url") }
+        loaders.append(loader)
         let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         // AirPlay and other external playback would fetch the loopback URL from another device, where it does not exist.
         player.allowsExternalPlayback = executor != .gateway

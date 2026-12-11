@@ -5,16 +5,19 @@ import android.content.pm.PackageManager
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.darthshadow.shunpike.device.NodeKeyStore
 import io.github.darthshadow.shunpike.device.NodeKeyStoreException
 import io.github.darthshadow.shunpike.device.PlatformObserver
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Before
 import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -23,14 +26,16 @@ import java.io.File
 import java.io.IOException
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.UnrecoverableKeyException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import kotlin.concurrent.thread
+import silodirect.Silodirect
 
 // These tests run the shunpike glue on a real device or emulator: the Android Keystore and the platform's network and
 // power services are what they check, so no fake could stand in for them.
-
-private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
 private fun sha256Hex(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
 
@@ -96,6 +101,61 @@ class NodeKeyStoreInstrumentedTest {
         assertArrayEquals(key, NodeKeyStore(context, name).load())
     }
 
+    // Android's Keystore reports a transient service error from getKey as an UnrecoverableKeyException whose cause is the
+    // KeyStoreException, and answers containsAlias with false for it. Neither means the key is gone.
+    private class FakeKeys(private val failure: Throwable) : NodeKeyStore.KeyAccess {
+        var creates = 0
+        override fun existing(): SecretKey? = throw failure
+        override fun create(): SecretKey {
+            creates++
+            return KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        }
+    }
+
+    private fun transientFailure() = UnrecoverableKeyException("Failed to obtain information about key").apply { initCause(IOException("SYSTEM_ERROR")) }
+
+    private fun invalidated() = UnrecoverableKeyException("Failed to obtain information about key").apply { initCause(KeyPermanentlyInvalidatedException("invalidated")) }
+
+    @Test
+    fun anUnrecoverableKeyExceptionWithATransientCauseFailsLoadAndLeavesTheFileAlone() {
+        NodeKeyStore(context, name).save(key)
+        val file = File(context.noBackupFilesDir, "shunpike-node-key-${sha256Hex(name)}.bin")
+        val before = file.readBytes()
+        try {
+            NodeKeyStore(file, FakeKeys(transientFailure())).load()
+            fail("a transient Keystore error returned instead of throwing")
+        } catch (expected: NodeKeyStoreException) {
+        }
+        assertArrayEquals(before, file.readBytes())
+        assertArrayEquals(key, NodeKeyStore(context, name).load())
+    }
+
+    @Test
+    fun anUnrecoverableKeyExceptionWithATransientCauseFailsSaveWithoutMakingAKey() {
+        NodeKeyStore(context, name).save(key)
+        val file = File(context.noBackupFilesDir, "shunpike-node-key-${sha256Hex(name)}.bin")
+        val before = file.readBytes()
+        val keys = FakeKeys(transientFailure())
+        try {
+            NodeKeyStore(file, keys).save(ByteArray(32) { 5 })
+            fail("a transient Keystore error did not fail the save")
+        } catch (expected: NodeKeyStoreException) {
+        }
+        assertEquals("a Keystore key was replaced on a transient error", 0, keys.creates)
+        assertArrayEquals(before, file.readBytes())
+        assertArrayEquals(key, NodeKeyStore(context, name).load())
+    }
+
+    @Test
+    fun anUnrecoverableKeyExceptionCausedByInvalidationIsPermanentLoss() {
+        NodeKeyStore(context, name).save(key)
+        val file = File(context.noBackupFilesDir, "shunpike-node-key-${sha256Hex(name)}.bin")
+        assertNull(NodeKeyStore(file, FakeKeys(invalidated())).load())
+        val keys = FakeKeys(invalidated())
+        NodeKeyStore(file, keys).save(ByteArray(32) { 6 })
+        assertEquals("an invalidated key was not made again", 1, keys.creates)
+    }
+
     @Test
     fun aFileCopiedOverAnotherStoresFailsToDecryptAndCountsAsLost() {
         val a = NodeKeyStore(context, name)
@@ -118,6 +178,13 @@ class NodeKeyStoreInstrumentedTest {
 
 class PlatformObserverInstrumentedTest {
     private val states = CopyOnWriteArrayList<JSONObject>()
+
+    // The observer is process-wide and keeps the first sink: a client that an earlier test class made has started it with the
+    // client's sink, and these tests would then read an empty list. Start from no observer.
+    @Before
+    fun startWithNoObserver() {
+        PlatformObserver.stop()
+    }
 
     @After
     fun stop() {
@@ -173,6 +240,24 @@ class PlatformObserverInstrumentedTest {
         val before = states.last().getLong("route_epoch")
         PlatformObserver.reportNetworkChange()
         waitFor("a higher epoch") { states.last().getLong("route_epoch") > before }
+    }
+
+    // The sink is the engine's platform state: an older epoch that arrives after a newer one would put the engine back on a
+    // network it has left. Four threads report changes at once, and each state must reach the sink after every older one, with no
+    // epoch missing. The system may push a state of its own meanwhile (a network callback, a Battery Saver change), so the count
+    // is a floor and the epochs must form one unbroken run: a lost push would leave a gap.
+    @Test
+    fun concurrentChangesReachTheSinkInEpochOrder() {
+        PlatformObserver.start(context) { states.add(JSONObject(it)) }
+        settle()
+        val first = states.size
+        val workers = List(4) { thread { repeat(500) { PlatformObserver.reportNetworkChange() } } }
+        workers.forEach { it.join() }
+        val epochs = states.drop(first).map { it.getLong("route_epoch") }
+        assertTrue("every report pushes a state: ${epochs.size} states for 2000 reports", epochs.size >= 2000)
+        assertEquals("a state arrived after a newer one", epochs.sorted(), epochs)
+        val distinct = epochs.distinct()
+        assertEquals("an epoch never reached the sink", (distinct.first()..distinct.last()).toList(), distinct)
     }
 
     // A phone that leaves Wi-Fi for cellular changes its default route. The device core needs that as a new route_epoch: it is
@@ -240,5 +325,54 @@ class PlatformObserverInstrumentedTest {
         shell("settings put global low_power 0")
         waitFor("low_power false", extra = power) { !states.last().getBoolean("low_power") }
         assertEquals(true, states.last().getBoolean("foreground"))
+    }
+}
+
+class ClientConstructionInstrumentedTest {
+    private val name = "test-" + UUID.randomUUID()
+    private val dir: File get() = context.noBackupFilesDir
+
+    @After
+    fun clean() {
+        dir.setWritable(true)
+        File(dir, "shunpike-node-key-${sha256Hex(name)}.bin").delete()
+        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("shunpike-node-key.${sha256Hex(name)}") }
+    }
+
+    // status() still answers after close(), so it cannot tell. waitChange(0) reports the current generation of an open client at
+    // once and fails with the code "closed" for a closed one.
+    private fun isOpen(go: silodirect.Client) = try {
+        go.waitChange(0)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    // A first launch has no stored key, so the first Keystore and file call is the save after the Go client exists. When it fails
+    // the constructor throws and nothing holds the client: it must be closed, or it keeps running for the life of the process.
+    @Test
+    fun aFirstKeySaveThatFailsClosesTheGoClient() {
+        var started: silodirect.Client? = null
+        val control = SiloDirectClient(context, "https://media.example.test", "test-device", "$name-control", false) { config -> Silodirect.new_(config).also { started = it } }
+        try {
+            assertTrue("the control: a constructed client is not open", isOpen(started!!))
+        } finally {
+            control.close()
+            File(dir, "shunpike-node-key-${sha256Hex("$name-control")}.bin").delete()
+            runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("shunpike-node-key.${sha256Hex("$name-control")}") }
+        }
+
+        started = null
+        assertTrue("the app's no-backup folder cannot be made read-only here", dir.setWritable(false))
+        try {
+            SiloDirectClient(context, "https://media.example.test", "test-device", name, false) { config -> Silodirect.new_(config).also { started = it } }
+            fail("the constructor returned although the key could not be saved")
+        } catch (expected: SiloDirectException) {
+            assertEquals(ErrorCode.INTERNAL, expected.code)
+        } finally {
+            dir.setWritable(true)
+        }
+        assertNotNull("no Go client was made before the save failed", started)
+        assertFalse("the Go client of a constructor that threw is still open", isOpen(started!!))
     }
 }

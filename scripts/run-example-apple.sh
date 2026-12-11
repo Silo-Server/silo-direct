@@ -102,14 +102,21 @@ want = {
 for key, value in want.items():
     if result.get(key) != value:
         sys.exit(f"FAIL {key}: got {result.get(key)!r}, want {value!r}")
-if not result.get("stream_url", "").startswith("http://127.0.0.1:"):
-    sys.exit(f"FAIL stream_url is not a loopback gateway URL: {result.get('stream_url')!r}")
+if result.get("stream_is_loopback") is not True:
+    sys.exit("FAIL the stream URL is not a loopback gateway URL")
 if result.get("played_seconds", 0) < 1:
     sys.exit(f"FAIL played_seconds: {result.get('played_seconds')!r}")
 if result.get("external_playback_allowed") is not False:
     sys.exit("FAIL allowsExternalPlayback is true for a gateway plan")
-if "via=direct" not in log:
-    sys.exit("FAIL the mock server saw no media request over the host engine (via=direct):\n" + log)
-print("ok: direct transport, gateway executor, played", result["played_seconds"], "s; media over the host engine;",
+if "via=direct kind=progressive" not in log:
+    sys.exit("FAIL the mock server saw no progressive media request over the host engine (via=direct):\n" + log)
+if result.get("hls_executor") != "gateway":
+    sys.exit(f"FAIL hls_executor: got {result.get('hls_executor')!r}, want 'gateway'")
+if result.get("hls_played_seconds", 0) < 1:
+    sys.exit(f"FAIL hls_played_seconds: {result.get('hls_played_seconds')!r}")
+# The mock answers a media route only with the bearer token, so an HLS request that arrived here carried the app's headers.
+if "via=direct kind=hls" not in log:
+    sys.exit("FAIL the mock server saw no HLS request over the host engine (via=direct kind=hls):\n" + log)
+print("ok: direct transport, gateway executor, played", result["played_seconds"], "s and the HLS plan", result["hls_played_seconds"], "s; media over the host engine;",
       "regular origin negotiated", result.get("regular_origin_protocol") or "(not recorded)")
 PY

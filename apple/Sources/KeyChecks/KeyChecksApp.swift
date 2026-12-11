@@ -1,6 +1,7 @@
 import Foundation
 import ShunpikeDevice
-import SiloDirect
+@_spi(Testing) import SiloDirect
+import SiloDirectC
 import SwiftUI
 
 // The checks that need the real Keychain: the node key store, and the client that stores its key through it.
@@ -35,6 +36,20 @@ private func expectCode(_ code: SiloDirectError.Code, _ body: () async throws ->
         return
     }
     throw Failure(description: "no error, want the code \(code.rawValue)")
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func increment() { lock.lock(); value += 1; lock.unlock() }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+/// Whether the C library still holds an open client under `handle`.
+private func isOpen(_ handle: UInt) -> Bool {
+    guard let text = silodirect_status(handle) else { return false }
+    silodirect_free(text)
+    return true
 }
 
 private final class Checks {
@@ -115,6 +130,35 @@ private final class Checks {
                 throw error
             }
             await client.close()
+        }
+        await check("a client whose first key save fails is closed, not left running") {
+            let healthy = try SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name())
+            try expect(isOpen(SiloDirectClient.newestHandle), "the control: a started client's handle is not open")
+            await healthy.close()
+            SiloDirectClient.failKeySaves = true
+            defer { SiloDirectClient.failKeySaves = false }
+            try await expectCode(.internal) { _ = try SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name()) }
+            let failed = SiloDirectClient.newestHandle
+            try expect(failed != 0, "no client was created before the save failed")
+            try expect(!isOpen(failed), "the client whose constructor threw is still open")
+        }
+        await check("a closed client reports closed") {
+            let client = try SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name())
+            await client.close()
+            try await expectCode(.closed) { _ = try await client.speedComparison() }
+            try await expectCode(.closed) { _ = try await client.status() }
+        }
+        await check("the status stream yields a change, not each timed-out wait") {
+            SiloDirectClient.setWaitTimeoutMs(200)
+            defer { SiloDirectClient.setWaitTimeoutMs(30_000) }
+            let client = try SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name())
+            let seen = Counter()
+            let collector = Task { for await _ in client.statuses { seen.increment() } }
+            // About seven waits time out in this time; none changes the status.
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            await client.close()
+            await collector.value
+            try expect(seen.count == 1, "the stream yielded \(seen.count) statuses, want the first one only")
         }
         write()
     }

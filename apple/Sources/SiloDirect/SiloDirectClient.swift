@@ -114,13 +114,22 @@ public actor SiloDirectClient {
     }
 
     /// The direct and regular readings side by side.
-    public func speedComparison() throws -> Comparison { try Wire.decode(Comparison.self, from: core.speedComparison()) }
+    public func speedComparison() throws -> Comparison { try Wire.decode(Comparison.self, from: try core.speedComparison()) }
 
     /// The current status, with every action that waits for the app.
     public func status() throws -> Status { try core.readStatus() }
 
     /// Ends the client. The node key stays stored. Closing twice does nothing.
     public func close() { core.close() }
+
+    /// What the package's own checks need to set up and to see: a shorter wait for the status stream, a failing key save, and the
+    /// C handle of the newest client.
+    @_spi(Testing) public static func setWaitTimeoutMs(_ ms: Int64) { Core.waitTimeoutMs = ms }
+    @_spi(Testing) public static var failKeySaves: Bool {
+        get { Core.failKeySaves }
+        set { Core.failKeySaves = newValue }
+    }
+    @_spi(Testing) public static var newestHandle: UInt { Core.newestHandle }
 
     /// Says whether the app plays a `gateway` plan's media in the background (audio or Picture in Picture). Call it with
     /// `true` for as long as that plays and with `false` after; otherwise the bundle closes its loopback listener when
@@ -150,6 +159,11 @@ final class Core: @unchecked Sendable {
 
     static func startPlatform() { _ = platformOnce }
 
+    /// How long one wait for a change lasts. Only the package's own checks shorten it.
+    nonisolated(unsafe) static var waitTimeoutMs: Int64 = 30_000
+    nonisolated(unsafe) static var failKeySaves = false
+    nonisolated(unsafe) static var newestHandle: UInt = 0
+
     init(baseURL: String, deviceID: String, storageKey: String) throws {
         guard let keys = NodeKeyStore(storageKey: storageKey) else {
             throw SiloDirectError(code: .invalidArgument, detail: "the storage key is 1 to 1024 bytes of UTF-8")
@@ -170,8 +184,15 @@ final class Core: @unchecked Sendable {
         }
         try Core.check(err)
         self.handle = handle
+        Core.newestHandle = handle
         savedKey = stored ?? Data()
-        try persistKey()
+        do {
+            try persistKey()
+        } catch {
+            // The client is not handed out, so nothing else can close it: it would keep its goroutines and its handle.
+            Core.take(silodirect_close(handle))
+            throw error
+        }
     }
 
     // MARK: Calls
@@ -196,7 +217,10 @@ final class Core: @unchecked Sendable {
     func closePlan(_ planID: String) { withMutableCString(planID) { silodirect_close_plan(handle, $0) } }
     func openProbe(_ sizeBytes: Int64) throws -> String { try Core.result { out in silodirect_open_probe(handle, sizeBytes, &out) } }
     func recordReading(_ reading: String) throws { try Core.check(withMutableCString(reading) { silodirect_record_reading(handle, $0) }) }
-    func speedComparison() -> String { Core.take(silodirect_speed_comparison(handle)) ?? "{}" }
+    func speedComparison() throws -> String {
+        guard let text = Core.take(silodirect_speed_comparison(handle)) else { throw SiloDirectError(code: .closed) }
+        return text
+    }
 
     func readStatus() throws -> Status {
         guard let text = Core.take(silodirect_status(handle)) else { throw SiloDirectError(code: .closed) }
@@ -216,17 +240,23 @@ final class Core: @unchecked Sendable {
 
     /// One thread waits for changes and refreshes the stream; `Status` holds the actions, so a missed wake loses nothing.
     func watch(_ continuation: AsyncStream<Status>.Continuation) {
-        if let first = try? readStatus() { continuation.yield(first) }
+        let initial = try? readStatus()
+        if let first = initial { continuation.yield(first) }
         let thread = Thread { [self] in
+            var last = initial
             var generation: Int64 = 0
             while !isClosed {
-                let err = silodirect_wait_change(handle, 30_000, &generation)
+                let err = silodirect_wait_change(handle, Core.waitTimeoutMs, &generation)
                 if let text = Core.take(err) {
                     if SiloDirectError(text: text).code == .closed { break }
                     Thread.sleep(forTimeInterval: 1) // an unexpected failure must not spin
                     continue
                 }
-                if let status = try? readStatus() { continuation.yield(status) }
+                // A wait that times out with no change returns without an error: the status is the one already yielded.
+                if let status = try? readStatus(), status != last {
+                    last = status
+                    continuation.yield(status)
+                }
             }
             continuation.finish()
         }
@@ -249,6 +279,7 @@ final class Core: @unchecked Sendable {
         guard silodirect_node_key(handle, &buffer) == 32 else { return }
         let key = Data(buffer)
         guard key != savedKey else { return }
+        if Core.failKeySaves { throw SiloDirectError(code: .internal, detail: "the node key store failed: a check refused the save") }
         do {
             try keys.save(key)
         } catch {

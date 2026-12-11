@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- The test app's trust: the fixture CA for trusted.test only. Every other host gets the system's roots. -->
+    <!-- The test app's trust: the fixture CA for trusted.test, the mock server's CA for 10.0.2.2. Every other host gets the system's roots. -->
     <application android:networkSecurityConfig="@xml/network_security_config" />
 </manifest>

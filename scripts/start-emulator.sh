@@ -4,7 +4,7 @@
 #
 # Usage: scripts/start-emulator.sh API OUT_DIR [BOOT_TIMEOUT_S]
 #   API             the Android API level of the system image: 24 or 36 in the androidcheck image
-#   OUT_DIR         receives emulator.log, emulator.pid and avdmanager.log
+#   OUT_DIR         receives emulator.log, emulator.pid, emulator.serial, emulator.avd and avdmanager.log
 #   BOOT_TIMEOUT_S  how long to wait for the boot, default 420; on a miss the script prints what it knows and exits 1
 # Stop it with scripts/stop-emulator.sh OUT_DIR.
 #
@@ -23,6 +23,8 @@ export ANDROID_AVD_HOME=${ANDROID_AVD_HOME:-$ANDROID_USER_HOME/avd}
 mkdir -p "$ANDROID_AVD_HOME"
 
 name=check-$api
+# A named console port, so stop-emulator.sh can stop this emulator and no other one on the machine.
+console_port=${EMULATOR_PORT:-5554}
 image="system-images;android-$api;google_apis;x86_64"
 
 # What a failed boot needs the reader to see, printed to stderr: the host side (KVM, memory, space), the AVD, the emulator's own
@@ -69,9 +71,11 @@ mv "$config.new" "$config"
 
 adb start-server >/dev/null 2>&1
 # -show-kernel puts the guest's kernel and init output in emulator.log, so a slow or stuck boot shows where it is.
-emulator -avd "$name" -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -accel on -gpu swiftshader_indirect \
+emulator -avd "$name" -port "$console_port" -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data -accel on -gpu swiftshader_indirect \
 	-memory 2048 -cores 2 -verbose -show-kernel </dev/null >"$out/emulator.log" 2>&1 &
 echo $! >"$out/emulator.pid"
+echo "emulator-$console_port" >"$out/emulator.serial"
+echo "$name" >"$out/emulator.avd"
 
 # Poll with bounded calls: `adb wait-for-device` has no limit of its own and hides a dead emulator.
 start=$SECONDS

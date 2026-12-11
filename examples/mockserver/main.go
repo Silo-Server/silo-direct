@@ -5,10 +5,15 @@
 // It is a test fixture: one account, one item, one media file, one bearer token, and a CA made at start that the example
 // trusts. It checks no password and keeps nothing between runs.
 //
-//	mockserver -out DIR [-port 8443] [-engine-port 8444] [-advertise 10.0.2.2,127.0.0.1] [-token T] [-item ID] [-engine-log]
+//	mockserver -out DIR [-port 8443] [-engine-port 8444] [-advertise 10.0.2.2,127.0.0.1] [-token T] [-item ID] [-lab]
 //
 // -out receives ca.pem (the certificate authority the app must trust) and ready.json (what a script needs to configure the
 // app: the port, the TLS pin, the token and the item). The server writes ready.json when it is serving.
+//
+// The item ID plays as a progressive MP4. The ID with "-hls" added plays as native HLS: a master playlist, a media playlist and
+// two MPEG-TS segments, cut from the same media. Both need the bearer token.
+//
+// -lab adds the trust lab (lab.go) for the Android trust checks; it also writes otherca.pem and userca.pem to -out.
 package main
 
 import (
@@ -19,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -30,6 +36,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
+
+	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
 func main() {
@@ -39,7 +47,7 @@ func main() {
 	advertise := flag.String("advertise", "10.0.2.2,127.0.0.1", "comma-separated addresses the host engine tells devices to dial: 10.0.2.2 is the Android emulator's name for this machine, 127.0.0.1 the iOS simulator's")
 	token := flag.String("token", "example-token", "the bearer token the API and the media routes accept")
 	item := flag.String("item", "example-item", "the one item the server can play")
-	engineLog := flag.Bool("engine-log", false, "write the host engine's debug log (magicsock's discovery and path lines) to the log")
+	labOn := flag.Bool("lab", false, "serve the trust lab: two extra TLS listeners whose certificate the test picks, and who-registered reports")
 	fixtures := flag.String("trust-fixtures", "", "write the certificates of the Android trust test to this folder and exit")
 	flag.Parse()
 	if *fixtures != "" {
@@ -75,28 +83,43 @@ func main() {
 		log.Fatalf("mockserver: %v", err)
 	}
 
-	host, err := startHost(ctx, hostConfig{enginePort: uint16(*enginePort), advertise: addrs, tls: pki.serverTLS(), pin: pki.pin, engineLog: *engineLog})
+	cfg := hostConfig{enginePort: uint16(*enginePort), advertise: addrs, tls: pki.serverTLS(), pin: pki.pin}
+	var trustLab *lab
+	if *labOn {
+		if trustLab, err = newLab(pki, *out); err != nil {
+			log.Fatalf("mockserver: %v", err)
+		}
+		// The signaling leg is dialed at the lab's own listener, so its certificate is chosen apart from the coordination leg's.
+		signalURL := "https://" + net.JoinHostPort(addrs[0].String(), strconv.Itoa(*port+labListeners["signal"])) + "/coordination/signal"
+		cfg.regions = []protocol.Region{{ID: 0, Code: "default", URL: signalURL}}
+		cfg.lab = trustLab
+	}
+	host, err := startHost(ctx, cfg)
 	if err != nil {
 		log.Fatalf("mockserver: %v", err)
 	}
 	defer host.close()
 
-	api := &api{token: *token, item: *item, host: host, pin: pki.pin, port: *port}
+	api := &api{token: *token, item: *item, host: host, pin: pki.pin, port: *port, lab: trustLab}
 	handler := api.routes()
 	host.serveMedia(logMedia("direct", handler))
 
 	tcp := &http.Server{
 		Addr:              ":" + strconv.Itoa(*port),
 		Handler:           altSvc(*port, logMedia("origin", handler)),
-		TLSConfig:         pki.serverTLS(),
+		TLSConfig:         pki.tcpTLS(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	h3 := &http3.Server{Addr: ":" + strconv.Itoa(*port), TLSConfig: http3.ConfigureTLSConfig(pki.serverTLS()), Handler: logMedia("origin", handler)}
-	errs := make(chan error, 2)
+	errs := make(chan error, 4)
 	go func() { errs <- tcp.ListenAndServeTLS("", "") }()
 	go func() { errs <- h3.ListenAndServe() }()
+	var labServers []*http.Server
+	if trustLab != nil {
+		labServers = trustLab.listen(*port, handler, errs)
+	}
 
-	ready, err := json.Marshal(map[string]any{"port": *port, "engine_port": *enginePort, "tls_pin": pki.pin, "token": *token, "item": *item})
+	ready, err := json.Marshal(map[string]any{"port": *port, "engine_port": *enginePort, "tls_pin": pki.pin, "token": *token, "item": *item, "lab": trustLab != nil})
 	if err != nil {
 		log.Fatalf("mockserver: %v", err)
 	}
@@ -116,6 +139,9 @@ func main() {
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = tcp.Shutdown(shutdown)
+	for _, srv := range labServers {
+		_ = srv.Shutdown(shutdown)
+	}
 	_ = h3.Close()
 }
 
@@ -135,11 +161,19 @@ func pinOf(spki []byte) string {
 }
 
 // logMedia logs each media request with the way it arrived: via=direct is the host engine's HTTP/3 server, the direct path;
-// via=origin is the HTTPS origin, the regular path. The example rows read these lines to show where the media flowed.
+// via=origin is the HTTPS origin, the regular path. kind says which item it was. The example rows read these lines to show where
+// the media flowed.
 func logMedia(via string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/stream/") {
-			log.Printf("media via=%s proto=%s range=%q", via, r.Proto, r.Header.Get("Range"))
+		kind := ""
+		switch {
+		case strings.Contains(r.URL.Path, "/stream/"):
+			kind = "progressive"
+		case strings.Contains(r.URL.Path, "/transcode/"):
+			kind = "hls"
+		}
+		if kind != "" {
+			log.Printf("media via=%s kind=%s proto=%s range=%q", via, kind, r.Proto, r.Header.Get("Range"))
 		}
 		next.ServeHTTP(w, r)
 	})

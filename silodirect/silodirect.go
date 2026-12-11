@@ -85,7 +85,8 @@ func New(c *Config) (*Client, error) {
 	}
 	dcfg := device.Config{NodeKey: c.NodeKey}
 	if c.Debug {
-		dcfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		// Each line names the device, so a log that two clients in one process write can be told apart.
+		dcfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})).With("device", c.DeviceID)
 	}
 	dc, err := device.New(dcfg)
 	if err != nil {
@@ -114,8 +115,9 @@ type Config struct {
 	BaseURL  string // the saved base URL; https only (rule 8)
 	DeviceID string // the app's X-Silo-Device-Id value
 	NodeKey  []byte // 32-byte node private key from the shim's store; empty makes a new one
-	// Debug writes the engine's debug log (path discovery, endpoints, denied sends) to standard error, which gomobile sends to
-	// logcat on Android. It is for diagnosing a device and holds addresses and node IDs, so an app leaves it off.
+	// Debug writes the engine's debug log (path discovery, endpoints, denied sends, rebinds), each line tagged with the device ID,
+	// to standard error, which gomobile sends to logcat on Android. It is for diagnosing a device and holds addresses and node
+	// IDs, so an app leaves it off; the Android and Apple classes do not offer it.
 	Debug bool
 }
 

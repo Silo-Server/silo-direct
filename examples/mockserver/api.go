@@ -4,19 +4,31 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/darthShadow/shunpike/coordination/protocol"
 )
 
-// sample is the one media file the server plays (media/gen.sh makes it).
+// media holds the one media file the server plays (media/gen.sh makes sample.mp4) and its HLS cut (media/gen-hls.sh makes hls/).
 //
-//go:embed media/sample.mp4
-var sample []byte
+//go:embed media/sample.mp4 media/hls
+var media embed.FS
+
+var sample = mustRead("media/sample.mp4")
+
+func mustRead(name string) []byte {
+	b, err := media.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
 // api answers the routes a plan uses, with the shapes Silo's contract gives them: the direct-connections capability document,
 // the enrollment route, the playback start route that returns a playback plan, a health route, and the progressive media route.
@@ -26,6 +38,7 @@ type api struct {
 	host  *host
 	pin   string
 	port  int
+	lab   *lab // nil outside -lab
 }
 
 func (a *api) routes() http.Handler {
@@ -40,6 +53,16 @@ func (a *api) routes() http.Handler {
 	// /api/v2, and an app on the regular path asks for it wherever it resolves the plan URL, so both spellings answer.
 	mux.HandleFunc("GET /api/v2/stream/{session}", a.auth(a.stream))
 	mux.HandleFunc("GET /stream/{session}", a.auth(a.stream))
+	// The HLS item's playlists and segments: the master, then the one-segment-deep directory the gateway scopes. Both spellings
+	// answer, as for progressive media.
+	for _, prefix := range []string{"/api/v2", ""} {
+		mux.HandleFunc("GET "+prefix+"/playback/transcode/{session}/master.m3u8", a.auth(a.hls("master.m3u8")))
+		mux.HandleFunc("GET "+prefix+"/playback/transcode/{session}/segment/{name}", a.auth(a.hls("")))
+	}
+	if a.lab != nil {
+		mux.HandleFunc("GET /mock/seen", a.auth(a.lab.seen))
+		mux.HandleFunc("POST /mock/mode", a.auth(a.lab.setMode))
+	}
 	mux.Handle("/coordination/", http.StripPrefix("/coordination", a.host.coordination()))
 	return mux
 }
@@ -104,14 +127,14 @@ func (a *api) enrollment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "expires_at": expires.UTC().Format(time.RFC3339)})
 }
 
-// start answers a playback start with a V3 plan for the one item: the original file over progressive HTTP, on the media
-// transport the app asked for.
+// start answers a playback start with a V3 plan for the one item: the original file over progressive HTTP, or for the item's
+// "-hls" twin the same media as HLS, on the media transport the app asked for.
 func (a *api) start(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ItemID         string `json:"item_id"`
 		MediaTransport string `json:"media_transport"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil || body.ItemID != a.item {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil || (body.ItemID != a.item && body.ItemID != a.item+"-hls") {
 		problem(w, http.StatusNotFound, "item_not_found")
 		return
 	}
@@ -120,6 +143,26 @@ func (a *api) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := newSession()
+	delivery := "original_http"
+	stream := map[string]any{
+		"url":            "/stream/" + id,
+		"protocol":       "http_progressive",
+		"container":      "mp4",
+		"mime_type":      "video/mp4",
+		"headers":        map[string]any{},
+		"header_refresh": "none",
+	}
+	if body.ItemID == a.item+"-hls" {
+		delivery = "server_transcode_hls"
+		stream = map[string]any{
+			"url":            "/playback/transcode/" + id + "/master.m3u8",
+			"protocol":       "hls",
+			"container":      "hls",
+			"mime_type":      "application/vnd.apple.mpegurl",
+			"headers":        map[string]any{},
+			"header_refresh": "none",
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"protocol_version": 3,
 		"outcome":          "playable",
@@ -130,18 +173,38 @@ func (a *api) start(w http.ResponseWriter, r *http.Request) {
 			"session_id":       id,
 			"media_transport":  body.MediaTransport,
 			"expires_at":       time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-			"delivery":         "original_http",
-			"stream": map[string]any{
-				"url":            "/stream/" + id,
-				"protocol":       "http_progressive",
-				"container":      "mp4",
-				"mime_type":      "video/mp4",
-				"headers":        map[string]any{},
-				"header_refresh": "none",
-			},
+			"delivery":         delivery,
+			"stream":           stream,
 			"effective_recipe": map[string]any{"video_codec": "h264", "audio_codec": "aac", "width": 320, "height": 240, "bitrate_kbps": 200},
 		},
 	})
+}
+
+// hls serves the HLS item's files: the master playlist when name is set, else the file the route names (the media playlist or a
+// segment, one path segment under segment/).
+func (a *api) hls(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		file := name
+		if file == "" {
+			file = r.PathValue("name")
+		}
+		// The name is one path segment of a fixed set: the embedded folder answers for nothing else.
+		if file != path.Base(file) || strings.HasPrefix(file, ".") {
+			problem(w, http.StatusNotFound, "not_found")
+			return
+		}
+		data, err := media.ReadFile("media/hls/" + file)
+		if err != nil {
+			problem(w, http.StatusNotFound, "not_found")
+			return
+		}
+		if strings.HasSuffix(file, ".m3u8") {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		} else {
+			w.Header().Set("Content-Type", "video/mp2t")
+		}
+		http.ServeContent(w, r, file, time.Time{}, bytes.NewReader(data))
+	}
 }
 
 // stream serves the media file with range support, so any player can start and seek.

@@ -8,7 +8,6 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 //   -PexampleBaseUrl=URL      the server (a real app gets this from its sign-in)
 //   -PexampleToken=TOKEN      the bearer token
 //   -PexampleItem=ID          the item to play
-//   -PexampleDebug=true       optional: the client writes the engine's debug log to logcat (tag GoLog)
 
 plugins {
     id("com.android.application")
@@ -31,7 +30,6 @@ android {
         buildConfigField("String", "EXAMPLE_BASE_URL", "\"${property("exampleBaseUrl")}\"")
         buildConfigField("String", "EXAMPLE_TOKEN", "\"${property("exampleToken")}\"")
         buildConfigField("String", "EXAMPLE_ITEM", "\"${property("exampleItem")}\"")
-        buildConfigField("boolean", "EXAMPLE_DEBUG", "${findProperty("exampleDebug") ?: "false"}")
     }
 
     buildFeatures { buildConfig = true }

@@ -4,6 +4,14 @@
         <domain includeSubdomains="false">trusted.test</domain>
         <trust-anchors>
             <!-- scripts/run-android-tests.sh writes this file from the mock server's trust fixtures. -->
+            <certificates src="@raw/fixture_ca" />
+        </trust-anchors>
+    </domain-config>
+    <domain-config>
+        <!-- The mock server the live checks run against, under the emulator's name for the machine that runs it. Its CA is the one
+             trust anchor: a user-installed CA and every other CA are refused for this host. -->
+        <domain includeSubdomains="false">10.0.2.2</domain>
+        <trust-anchors>
             <certificates src="@raw/mock_ca" />
         </trust-anchors>
     </domain-config>

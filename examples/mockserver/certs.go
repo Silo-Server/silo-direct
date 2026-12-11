@@ -20,6 +20,9 @@ type pki struct {
 	caPEM []byte
 	leaf  tls.Certificate
 	pin   string
+	ca    *x509.Certificate
+	caKey *ecdsa.PrivateKey
+	ips   []net.IP
 }
 
 // newPKI makes a CA and a server certificate for localhost, 127.0.0.1, ::1 and each advertised address, so the one certificate
@@ -78,10 +81,21 @@ func newPKI(addrs []netip.Addr) (*pki, error) {
 		caPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
 		leaf:  tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey},
 		pin:   pinOf(leaf.RawSubjectPublicKeyInfo),
+		ca:    ca,
+		caKey: caKey,
+		ips:   ips,
 	}, nil
 }
 
-// serverTLS is a fresh TLS configuration for one listener: each listener changes its own copy.
+// serverTLS is a fresh TLS configuration for one QUIC listener, which needs TLS 1.3: each listener changes its own copy.
 func (p *pki) serverTLS() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.leaf}}
+}
+
+// tcpTLS is a fresh TLS configuration for one TCP listener. It allows TLS 1.2 because a real server does and Android 7 (API 24)
+// has no TLS 1.3: an app's platform client could not reach the mock otherwise.
+func (p *pki) tcpTLS() *tls.Config {
+	cfg := p.serverTLS()
+	cfg.MinVersion = tls.VersionTLS12
+	return cfg
 }

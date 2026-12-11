@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Builds the Apple example app against the Swift package for every slice and checks what it built.
+# Builds the Apple example app against the Swift package for every slice, archives it for iOS, and checks what it built.
 #
 # Usage: scripts/build-example-apple.sh OUT_DIR
-#   OUT_DIR  receives derived/ (xcodebuild's derived data); the example's executable per slice is under
-#            derived/Build/Products/<Configuration>-<sdk>/ExamplePlayer
+#   OUT_DIR  receives derived/ (xcodebuild's derived data), the example's executable per slice under
+#            derived/Build/Products/<Configuration>-<sdk>/ExamplePlayer, and ExamplePlayer.xcarchive
 #
 # Needs apple/SiloDirectC.xcframework (scripts/build-xcframework.sh) and macOS with Xcode. The example is a Swift package
 # executable that depends on ../../apple the way an app does, so linking it proves each XCFramework slice, the module map's
 # link lines and the package's glue target on that platform. Per slice it checks:
-#   - vtool names the platform the slice is for (an executable of the wrong platform would link and not run);
-#   - the package's resource bundle holds PrivacyInfo.xcprivacy, which the package's privacy manifest ships as.
+#   - vtool names the platform the slice is for (an executable of the wrong platform would link and not run).
+# Then `xcodebuild archive` builds the example for iOS as a shipping app does (Release), and the privacy manifest is read from
+# the archive, because the archive is what an app uploads, not the Debug build products.
 set -euo pipefail
 
 out=${1:?usage: build-example-apple.sh OUT_DIR}
@@ -52,10 +53,26 @@ for entry in "${slices[@]}"; do
 		exit 1
 	}
 	xcrun vtool -show-build "$binary" | awk '$1 == "platform" || $1 == "minos" { printf "%s %s\n", $1, $2 }' | sort | uniq -c
-	manifest=$(find "$products" -path '*_SiloDirect.bundle/*' -name PrivacyInfo.xcprivacy | head -n 1)
-	[[ -n $manifest ]] || {
-		echo "FAIL $name: no SiloDirect resource bundle with PrivacyInfo.xcprivacy under $products" >&2
+	echo "ok $name: platform $platform"
+done
+
+echo "-- archive the example for iOS"
+archive=$out/ExamplePlayer.xcarchive
+rm -rf "$archive"
+xcodebuild archive -scheme ExamplePlayer -configuration Release -destination "generic/platform=iOS" -archivePath "$archive" \
+	-derivedDataPath "$out/derived-archive" CODE_SIGNING_ALLOWED=NO SKIP_INSTALL=NO -quiet
+manifest=$(find "$archive" -name PrivacyInfo.xcprivacy -path '*SiloDirect*' | head -n 1)
+[[ -n $manifest ]] || {
+	echo "FAIL archive: no SiloDirect resource bundle with PrivacyInfo.xcprivacy in $archive; its files:" >&2
+	find "$archive" | head -n 80 >&2
+	exit 1
+}
+plutil -lint "$manifest"
+# The manifest declares the required-reason APIs the Go runtime uses (apple/Sources/SiloDirect/PrivacyInfo.xcprivacy).
+for reason in SystemBootTime FileTimestamp; do
+	plutil -convert xml1 -o - "$manifest" | grep -q "NSPrivacyAccessedAPICategory$reason" || {
+		echo "FAIL archive: $manifest does not declare $reason" >&2
 		exit 1
 	}
-	echo "ok $name: platform $platform, privacy manifest at ${manifest#"$products"/}"
 done
+echo "ok archive: privacy manifest at ${manifest#"$archive"/}"
