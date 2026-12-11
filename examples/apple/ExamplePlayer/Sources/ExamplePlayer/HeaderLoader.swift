@@ -17,6 +17,21 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
     private let headers: [String: String]
     private let session = URLSession(configuration: .ephemeral)
     let queue = DispatchQueue(label: "org.siloserver.example.header-loader")
+    private let traceLock = NSLock()
+    private var traceLines: [String] = []
+
+    /// What the loader fetched and what each fetch answered, for the error of a player that failed.
+    var trace: String {
+        traceLock.lock()
+        defer { traceLock.unlock() }
+        return traceLines.suffix(12).joined(separator: "; ")
+    }
+
+    private func note(_ line: String) {
+        traceLock.lock()
+        traceLines.append(line)
+        traceLock.unlock()
+    }
 
     init(headers: [String: String]) { self.headers = headers }
 
@@ -43,15 +58,20 @@ final class HeaderLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Se
         guard let target = parts.url else { return false }
         var request = URLRequest(url: target)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        let name = target.path
+        let asked = loadingRequest.dataRequest.map { "offset \($0.requestedOffset) length \($0.requestedLength)" } ?? "info only"
         session.dataTask(with: request) { data, response, error in
             if let error {
+                self.note("\(name): \(error.localizedDescription)")
                 loadingRequest.finishLoading(with: error)
                 return
             }
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), let data else {
+                self.note("\(name): bad response \((response as? HTTPURLResponse)?.statusCode ?? 0)")
                 loadingRequest.finishLoading(with: URLError(.badServerResponse))
                 return
             }
+            self.note("\(name): \(http.statusCode) \(data.count) bytes, \(http.mimeType ?? "no type"), asked \(asked)")
             if let info = loadingRequest.contentInformationRequest {
                 info.contentType = Self.contentType(of: target, mimeType: http.mimeType)
                 info.contentLength = Int64(data.count)

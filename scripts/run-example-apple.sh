@@ -89,7 +89,8 @@ cat "$out/result.json"
 echo
 
 echo "-- check the result"
-python3 - "$out/result.json" "$out/mock/log.txt" <<'PY'
+check_rc=0
+python3 - "$out/result.json" "$out/mock/log.txt" <<'PY' || check_rc=$?
 import json, sys
 
 result = json.load(open(sys.argv[1]))
@@ -120,3 +121,9 @@ if "via=direct kind=hls" not in log:
 print("ok: direct transport, gateway executor, played", result["played_seconds"], "s and the HLS plan", result["hls_played_seconds"], "s; media over the host engine;",
       "regular origin negotiated", result.get("regular_origin_protocol") or "(not recorded)")
 PY
+# The mock's log shows which media requests reached the host engine, so a failed check has it beside the reason.
+if ((check_rc != 0)); then
+	echo "-- the mock server's log (last 60 lines), for the failed check" >&2
+	tail -n 60 "$out/mock/log.txt" >&2
+	exit "$check_rc"
+fi

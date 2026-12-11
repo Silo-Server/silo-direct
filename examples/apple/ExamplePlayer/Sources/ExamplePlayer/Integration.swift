@@ -259,14 +259,30 @@ final class Integration {
         return player
     }
 
+    // What the failed item and the header loader know, so the example's result says where playback stopped.
+    private func failureDetail(of item: AVPlayerItem) -> String {
+        var parts: [String] = []
+        if let error = item.error as NSError? {
+            parts.append("error \(error.domain) \(error.code) \(error.localizedDescription)")
+            if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+                parts.append("underlying \(underlying.domain) \(underlying.code) \(underlying.localizedDescription)")
+            }
+        }
+        for event in item.errorLog()?.events.suffix(4) ?? [] {
+            parts.append("log \(event.uri ?? "-") status \(event.errorStatusCode) \(event.errorComment ?? "")")
+        }
+        parts.append("loader [\(loaders.last?.trace ?? "")]")
+        return parts.joined(separator: " | ")
+    }
+
     private func waitUntilPlaying(_ player: AVPlayer) async throws -> Double {
         for _ in 0..<150 {
-            if player.currentItem?.status == .failed { throw ServerProblem(code: "playback_failed") }
+            if let item = player.currentItem, item.status == .failed { throw PlaybackFailed(detail: failureDetail(of: item)) }
             let seconds = player.currentTime().seconds
             if seconds >= 1 { return seconds }
             try await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw ServerProblem(code: "playback_timeout")
+        throw PlaybackFailed(detail: "no progress in 30 s; " + (player.currentItem.map(failureDetail(of:)) ?? "no item"))
     }
 
     // MARK: Protocol record
@@ -283,4 +299,10 @@ final class Integration {
         _ = try await session.data(for: request("/api/v2/health"))
         return metrics.name
     }
+}
+
+/// A player item that failed, with what the item and the header loader reported.
+struct PlaybackFailed: Error, CustomStringConvertible {
+    let detail: String
+    var description: String { "playback_failed: \(detail)" }
 }
