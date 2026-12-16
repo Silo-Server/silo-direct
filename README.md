@@ -18,3 +18,9 @@ Each example is one bare player screen. It builds from the same artifact an app 
 ## One Go Library per App
 
 An app can carry one Go library. The bundle brings its own Go runtime, so an app that already ships another Go library cannot add this one as it stands. Step 1 of the contract says why.
+
+## License
+
+Silo Direct is licensed under `AGPL-3.0-or-later`, with the two additional permissions the Silo apps that carry it use. One allows distribution through app stores such as the Apple App Store and TestFlight despite their signing, DRM and redistribution terms. The other allows combining it with platform SDKs. See [LICENSE](LICENSE), [APPSTORE-EXCEPTION.md](APPSTORE-EXCEPTION.md) and [PLATFORM-EXCEPTION.md](PLATFORM-EXCEPTION.md). [CONTRIBUTING.md](CONTRIBUTING.md) has the terms for contributions.
+
+The Silo name, logo and wordmark are trademarks of Silo Media L.L.C. and are not covered by the AGPL. See the [trademark policy](https://github.com/Silo-Server/siloserver.org/blob/main/TRADEMARK.md).
