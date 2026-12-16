@@ -21,6 +21,8 @@ An app can carry one Go library. The bundle brings its own Go runtime, so an app
 
 ## License
 
-Silo Direct is licensed under `AGPL-3.0-or-later`, with the two additional permissions the Silo apps that carry it use. One allows distribution through app stores such as the Apple App Store and TestFlight despite their signing, DRM and redistribution terms. The other allows combining it with platform SDKs. See [LICENSE](LICENSE), [APPSTORE-EXCEPTION.md](APPSTORE-EXCEPTION.md) and [PLATFORM-EXCEPTION.md](PLATFORM-EXCEPTION.md). [CONTRIBUTING.md](CONTRIBUTING.md) has the terms for contributions.
+Silo Direct is licensed under `BSD-3-Clause`, the license of shunpike. See [LICENSE](LICENSE).
 
-The Silo name, logo and wordmark are trademarks of Silo Media L.L.C. and are not covered by the AGPL. See the [trademark policy](https://github.com/Silo-Server/siloserver.org/blob/main/TRADEMARK.md).
+The response fixtures in [testdata/protocol_v3](testdata/protocol_v3) are copied from silo-server and stay under that repository's license, `AGPL-3.0-or-later`. Only tests read them; no build of the bundle contains them.
+
+The Silo name, logo and wordmark are trademarks of Silo Media L.L.C. and this license does not cover them. See the [trademark policy](https://github.com/Silo-Server/siloserver.org/blob/main/TRADEMARK.md).
