@@ -127,22 +127,29 @@ mkdir -p "$out/$slice"
 out=$(cd "$out" && pwd)
 
 cd "$root"
-# The SDK and minimum ride in CC, not the environment: Go's build cache keys cgo objects on CC, the CGO_* flags and the
-# compiler's version line, never on what clangwrap.sh reads from the environment. With them outside CC, the four
-# GOOS=ios slices shared one set of cached C objects, and the archive built second carried the first one's platform.
+# The SDK and minimum ride in CC, not the environment: Go's build cache keys cgo objects on CC and the CGO_* flags, never on
+# what clangwrap.sh reads from the environment. With them outside CC, the four GOOS=ios slices shared one set of cached C
+# objects, and the archive built second carried the first one's platform. For the same reason CC names the compiler's
+# version and the SDK's build: Go would key on the compiler's version itself, but it asks the first word of CC, which is env.
+# Without them a cache filled by one Xcode would serve another's objects.
 # -trimpath strips the checkout's path from Go's output and -ffile-prefix-map from the C objects' debug info, so two
 # checkouts at different paths build the same bytes. CGO_CFLAGS replaces cgo's default, which is -O2 -g.
 # The rest makes every build of a commit the same bytes:
 #   - The second -ffile-prefix-map writes the SDK paths in that debug info as if Xcode were at its default location, so a
 #     runner's /Applications/Xcode_<version>.app and a Mac's /Applications/Xcode.app give the same bytes for one Xcode version.
+#     The folder comes from xcrun, which resolves it as clang sees it (no symlink, no trailing slash).
 #   - ZERO_AR_DATE=1 is for the ar that Go's linker runs to write the archive: without it the archive's symbol table member
 #     carries the time of the build and the uid and gid of whoever ran it.
 #   - -buildid= leaves out Go's build ID, which hashes the build's flags, and so the checkout's path in CGO_CFLAGS.
 #   - -buildvcs=false leaves out the git state Go stamps into the build: the commit, whether the tree has changes, and a
 #     version taken from the tags, which tagging a release would change.
 #   - The umask at the top fixes the file modes that ar records for each member.
-developer=${DEVELOPER_DIR:-$(xcode-select -p)}
-ZERO_AR_DATE=1 CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="env APPLE_SDK=$sdk APPLE_MIN=$min $root/scripts/clangwrap.sh" \
+platform_path=$(xcrun --sdk "$sdk" --show-sdk-platform-path)
+developer=${platform_path%/Platforms/*}
+clang_version=$(xcrun --sdk "$sdk" clang --version | head -n 1 | shasum -a 256 | cut -c1-16)
+sdk_build=$(xcrun --sdk "$sdk" --show-sdk-build-version)
+ZERO_AR_DATE=1 CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch \
+	CC="env APPLE_SDK=$sdk APPLE_MIN=$min APPLE_CLANG=$clang_version APPLE_SDK_BUILD=$sdk_build $root/scripts/clangwrap.sh" \
 	CGO_CFLAGS="-O2 -g -ffile-prefix-map=$root=. -ffile-prefix-map=$developer=/Applications/Xcode.app/Contents/Developer" \
 	go build -trimpath -buildvcs=false -ldflags=-buildid= -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
 

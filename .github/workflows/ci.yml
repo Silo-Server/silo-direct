@@ -46,18 +46,29 @@ jobs:
         run: scripts/build-example-apple.sh "$RUNNER_TEMP/example"
       - name: Example app on the iOS simulator
         run: scripts/run-example-apple.sh "$RUNNER_TEMP/example"
-      # Every build of a commit must make the same zip, so a published checksum can be checked against its source. A second
-      # build on the same runner catches a change that brings back a time, a path or an ordering into the bytes.
+      # Every build of a commit must make the same zip, so a published checksum can be checked against its source. The second
+      # build runs from a second checkout at another path with an empty Go build cache, so it compiles everything again. The
+      # step also fails on an absolute path in an archive other than Xcode's default developer folder, where the build writes
+      # the SDK's, and /tmp/go-build, the name Go gives its temporary folder.
       - name: A second XCFramework build is the same bytes
         run: |
           first=$RUNNER_TEMP/xcframework
           second=$RUNNER_TEMP/xcframework-again
-          scripts/build-xcframework.sh "$second"
+          git worktree add --detach "$RUNNER_TEMP/second-checkout" HEAD
+          GOCACHE=$RUNNER_TEMP/gocache-again "$RUNNER_TEMP/second-checkout/scripts/build-xcframework.sh" "$second"
           if ! cmp "$first/SiloDirectC.xcframework.zip" "$second/SiloDirectC.xcframework.zip"; then
             echo "FAIL two builds of this commit made different zips: checksum $(cat "$first/checksum.txt"), then $(cat "$second/checksum.txt")" >&2
             exit 1
           fi
-          echo "ok two builds made the same zip, checksum $(cat "$first/checksum.txt")"
+          paths=$(strings -a "$first"/SiloDirectC.xcframework/*/libsilodirect.a |
+            grep -oE '(^|[^[:alnum:]._/-])(/Users|/Volumes|/private|/var/folders|/tmp|/opt|/home|/Applications)/[^[:space:]]*' |
+            sed 's|^[^/]*||' | grep -vE '^(/Applications/Xcode\.app/Contents/Developer/|/tmp/go-build)' | sort -u || true)
+          if [[ -n $paths ]]; then
+            echo "FAIL the archives hold absolute paths of the machine that built them:" >&2
+            head -n 20 <<<"$paths" >&2
+            exit 1
+          fi
+          echo "ok two builds made the same zip, checksum $(cat "$first/checksum.txt"), and the archives hold no path of this machine"
       - name: Job summary
         if: always()
         run: |

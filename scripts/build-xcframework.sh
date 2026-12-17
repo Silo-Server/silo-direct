@@ -53,8 +53,10 @@ EOF
 (
 	cd "$out"
 	export TZ=UTC LC_ALL=C
+	# A file copied over one from an earlier run keeps that file's mode, whatever the umask.
+	chmod -R u=rwX,go=rX SiloDirectC.xcframework
 	find SiloDirectC.xcframework -exec touch -h -t 198001010000 {} +
-	find SiloDirectC.xcframework | sort | zip -q -X -@ SiloDirectC.xcframework.zip
+	find SiloDirectC.xcframework | sort | /usr/bin/zip -q -X -@ SiloDirectC.xcframework.zip
 )
 (cd "$root/apple" && swift package compute-checksum "$out/SiloDirectC.xcframework.zip") >"$out/checksum.txt"
 
