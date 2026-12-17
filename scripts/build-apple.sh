@@ -9,6 +9,8 @@
 #
 # Needs macOS with Xcode and Go. Floors: iOS 18, tvOS 26, macOS 26.
 set -euo pipefail
+# The archive records each member's file mode, so the mode must not depend on the caller's umask.
+umask 022
 
 slice=${1:?usage: build-apple.sh SLICE OUT_DIR}
 out=${2:?usage: build-apple.sh SLICE OUT_DIR}
@@ -130,12 +132,19 @@ cd "$root"
 # GOOS=ios slices shared one set of cached C objects, and the archive built second carried the first one's platform.
 # -trimpath strips the checkout's path from Go's output and -ffile-prefix-map from the C objects' debug info, so two
 # checkouts at different paths build the same bytes. CGO_CFLAGS replaces cgo's default, which is -O2 -g.
-# Two more settings make every build of a commit the same bytes. ZERO_AR_DATE=1 is for the ar that Go's linker runs to write
-# the archive: without it the archive's symbol table member carries the time of the build and the uid and gid of whoever ran
-# it. -buildid= leaves out Go's build ID, which hashes the build's flags, and so the checkout's path in CGO_CFLAGS.
+# The rest makes every build of a commit the same bytes:
+#   - The second -ffile-prefix-map writes the SDK paths in that debug info as if Xcode were at its default location, so a
+#     runner's /Applications/Xcode_<version>.app and a Mac's /Applications/Xcode.app give the same bytes for one Xcode version.
+#   - ZERO_AR_DATE=1 is for the ar that Go's linker runs to write the archive: without it the archive's symbol table member
+#     carries the time of the build and the uid and gid of whoever ran it.
+#   - -buildid= leaves out Go's build ID, which hashes the build's flags, and so the checkout's path in CGO_CFLAGS.
+#   - -buildvcs=false leaves out the git state Go stamps into the build: the commit, whether the tree has changes, and a
+#     version taken from the tags, which tagging a release would change.
+#   - The umask at the top fixes the file modes that ar records for each member.
+developer=${DEVELOPER_DIR:-$(xcode-select -p)}
 ZERO_AR_DATE=1 CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="env APPLE_SDK=$sdk APPLE_MIN=$min $root/scripts/clangwrap.sh" \
-	CGO_CFLAGS="-O2 -g -ffile-prefix-map=$root=." \
-	go build -trimpath -ldflags=-buildid= -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
+	CGO_CFLAGS="-O2 -g -ffile-prefix-map=$root=. -ffile-prefix-map=$developer=/Applications/Xcode.app/Contents/Developer" \
+	go build -trimpath -buildvcs=false -ldflags=-buildid= -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
 
 flagtext=$(CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch go_link_flags) || {
 	echo "FAIL $slice: could not read the link flags of the Go packages" >&2

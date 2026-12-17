@@ -8,6 +8,8 @@
 # Each slice ships its header and module.modulemap in Headers/SiloDirectC/; the map's `link framework` lines make a consumer
 # link what Go's runtime needs without a linker setting of its own. Needs macOS with Xcode and Go.
 set -euo pipefail
+# The zip records each file's mode, so the mode must not depend on the caller's umask.
+umask 022
 
 out=${1:?usage: build-xcframework.sh OUT_DIR}
 root=$(cd "$(dirname "$0")/.." && pwd)
