@@ -57,6 +57,7 @@ jobs:
   # Checks the Go module: formatting, vet and the tests under the race detector. Then it builds the C ABI as a linux/amd64
   # c-archive and runs a C caller against it (scripts/check-cabi.sh), and checks that go.mod's replace lines are the pinned
   # shunpike's: a dependency's replace lines do not reach its consumers, so go.mod copies them, and the copy has drifted before.
+  # Last, THIRD_PARTY_NOTICES.txt must list the modules the binaries link now, so a go.mod change brings its notices with it.
   go:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -100,6 +101,8 @@ jobs:
             exit 1
           fi
           echo "ok: go.mod's replace lines equal the pinned shunpike's"
+      - name: Third-party notices equal the module graph
+        run: scripts/third-party-notices.sh --check THIRD_PARTY_NOTICES.txt
 
   # Reports known vulnerabilities in the Go code silo-direct ships: govulncheck's source analysis of ./silodirect, its
   # dependencies' code included, as it builds for Android and iOS on arm64 with cgo off. It does not scan the release binaries,

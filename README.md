@@ -23,6 +23,8 @@ An app can carry one Go library. The bundle brings its own Go runtime, so an app
 
 Silo Direct is licensed under `BSD-3-Clause`, the license of shunpike. See [LICENSE](LICENSE).
 
+The XCFramework and the AAR each link the Go runtime and the Go modules Silo Direct builds on, so an app that ships them redistributes those too. [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) holds their licenses. `scripts/third-party-notices.sh` writes it from the package graph of each binary, and CI fails when it no longer matches go.mod.
+
 The response fixtures in [testdata/protocol_v3](testdata/protocol_v3) are copied from silo-server and stay under that repository's license, `AGPL-3.0-or-later`. Only tests read them; no build of the bundle contains them.
 
 The Silo name, logo and wordmark are trademarks of Silo Media L.L.C. and this license does not cover them. See the [trademark policy](https://github.com/Silo-Server/siloserver.org/blob/main/TRADEMARK.md).
