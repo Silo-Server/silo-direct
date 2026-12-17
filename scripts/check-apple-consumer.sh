@@ -22,6 +22,11 @@ out=$(cd "$out" && pwd)
 	echo "FAIL check-apple-consumer: apple/SiloDirectC.xcframework does not exist: run scripts/build-xcframework.sh" >&2
 	exit 1
 }
+# The checkout's path goes into a Swift string literal below.
+[[ $root != *[\"\\]* ]] || {
+	echo "FAIL check-apple-consumer: the checkout's path holds a quote or a backslash: $root" >&2
+	exit 1
+}
 
 echo "-- a second static XCFramework, Neighbor, with its module map at the root of Headers"
 neighbor=$out/neighbor
@@ -31,7 +36,7 @@ printf 'int neighbor_answer(void) { return 42; }\n' >"$neighbor/neighbor.c"
 printf 'int neighbor_answer(void);\n' >"$neighbor/headers/neighbor.h"
 printf 'module Neighbor {\n    header "neighbor.h"\n    export *\n}\n' >"$neighbor/headers/module.modulemap"
 xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=18.0 -c "$neighbor/neighbor.c" -o "$neighbor/neighbor.o"
-libtool -static -o "$neighbor/libneighbor.a" "$neighbor/neighbor.o"
+xcrun libtool -static -o "$neighbor/libneighbor.a" "$neighbor/neighbor.o"
 xcodebuild -create-xcframework -library "$neighbor/libneighbor.a" -headers "$neighbor/headers" \
 	-output "$neighbor/Neighbor.xcframework" >/dev/null
 
@@ -69,9 +74,17 @@ cd "$consumer"
 rm -rf "$out/derived"
 xcodebuild build -scheme Consumer -configuration Debug -destination "generic/platform=iOS Simulator" \
 	-derivedDataPath "$out/derived" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO -quiet
-binary=$out/derived/Build/Products/Debug-iphonesimulator/Consumer
-[[ -f $binary ]] || {
-	echo "FAIL check-apple-consumer: $binary was not built" >&2
+products=$out/derived/Build/Products/Debug-iphonesimulator
+[[ -f $products/Consumer ]] || {
+	echo "FAIL check-apple-consumer: $products/Consumer was not built" >&2
 	exit 1
 }
+# The check means something only while Xcode copies both XCFrameworks' headers into the shared include/ folder: Neighbor's
+# map at its root, SiloDirectC's one level down.
+if ! grep -q 'module Neighbor' "$products/include/module.modulemap" 2>/dev/null ||
+	! grep -q 'module SiloDirectC' "$products/include/SiloDirectC/module.modulemap" 2>/dev/null; then
+	echo "FAIL check-apple-consumer: $products/include does not hold Neighbor's map at its root and SiloDirectC's in SiloDirectC/," \
+		"so this build did not test the collision" >&2
+	exit 1
+fi
 echo "ok check-apple-consumer: SiloDirect links beside a second static XCFramework (iOS simulator)"
