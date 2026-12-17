@@ -130,9 +130,12 @@ cd "$root"
 # GOOS=ios slices shared one set of cached C objects, and the archive built second carried the first one's platform.
 # -trimpath strips the checkout's path from Go's output and -ffile-prefix-map from the C objects' debug info, so two
 # checkouts at different paths build the same bytes. CGO_CFLAGS replaces cgo's default, which is -O2 -g.
-CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="env APPLE_SDK=$sdk APPLE_MIN=$min $root/scripts/clangwrap.sh" \
+# Two more settings make every build of a commit the same bytes. ZERO_AR_DATE=1 is for the ar that Go's linker runs to write
+# the archive: without it the archive's symbol table member carries the time of the build and the uid and gid of whoever ran
+# it. -buildid= leaves out Go's build ID, which hashes the build's flags, and so the checkout's path in CGO_CFLAGS.
+ZERO_AR_DATE=1 CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch CC="env APPLE_SDK=$sdk APPLE_MIN=$min $root/scripts/clangwrap.sh" \
 	CGO_CFLAGS="-O2 -g -ffile-prefix-map=$root=." \
-	go build -trimpath -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
+	go build -trimpath -ldflags=-buildid= -buildmode=c-archive -o "$out/$slice/libsilodirect.a" ./cabi
 
 flagtext=$(CGO_ENABLED=1 GOOS=$goos GOARCH=$goarch go_link_flags) || {
 	echo "FAIL $slice: could not read the link flags of the Go packages" >&2

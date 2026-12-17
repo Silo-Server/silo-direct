@@ -30,7 +30,30 @@ done
 
 rm -rf "$out/SiloDirectC.xcframework" "$out/SiloDirectC.xcframework.zip"
 xcodebuild -create-xcframework "${args[@]}" -output "$out/SiloDirectC.xcframework"
-(cd "$out" && ditto -c -k --sequesterRsrc --keepParent SiloDirectC.xcframework SiloDirectC.xcframework.zip)
+# xcodebuild lists the slices in Info.plist in a different order on each run. Sorted by identifier, the same slices always
+# make the same file.
+python3 -I - "$out/SiloDirectC.xcframework/Info.plist" <<'EOF'
+import plistlib
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as f:
+    info = plistlib.load(f)
+for library in info["AvailableLibraries"]:
+    library["SupportedArchitectures"].sort()
+info["AvailableLibraries"].sort(key=lambda library: library["LibraryIdentifier"])
+with open(path, "wb") as f:
+    plistlib.dump(info, f, sort_keys=True)
+EOF
+# The same XCFramework always zips to the same bytes, so the same commit gets the same SwiftPM checksum: every entry gets one
+# fixed time (1980-01-01, the earliest a zip holds; TZ=UTC because a zip stores local time), entries go in byte order, and -X
+# leaves out the extra fields that would carry the builder's uid, gid and file times.
+(
+	cd "$out"
+	export TZ=UTC LC_ALL=C
+	find SiloDirectC.xcframework -exec touch -h -t 198001010000 {} +
+	find SiloDirectC.xcframework | sort | zip -q -X -@ SiloDirectC.xcframework.zip
+)
 (cd "$root/apple" && swift package compute-checksum "$out/SiloDirectC.xcframework.zip") >"$out/checksum.txt"
 
 rm -rf "$root/apple/SiloDirectC.xcframework"
