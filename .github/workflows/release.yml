@@ -187,28 +187,83 @@ jobs:
             echo "the tag $TAG exists and names this release commit, from an earlier try of this job"
           fi
           echo "$TAG names $commit, on top of $GITHUB_SHA"
-      # A rerun of this job after the release was created checks that it holds these files, publishes it if an earlier try
-      # left it a draft, and goes on to the checks.
+      # A rerun of this job may find the release an earlier try created. Before anything changes, every file on it must be one
+      # this run built, with the same bytes. A published release is then only checked: it must hold all the files and this
+      # run's notes. A draft, which an upload that stopped partway leaves, is completed: files whose upload never finished are
+      # deleted and uploaded again with the missing ones, the files are checked once more, and the draft gets this run's title
+      # and notes as it is published.
       - name: Create the GitHub release
         run: |
+          fail() {
+            echo "FAIL $*" >&2
+            exit 1
+          }
+          sha256() { sha256sum "$1" | cut -d' ' -f1; }
           assets=$RUNNER_TEMP/release/assets
+          notes=$RUNNER_TEMP/release/notes.md
+          title="Silo Direct $VERSION"
           # A version with a pre-release part is published as a pre-release and does not become the latest release.
-          prerelease=()
+          prerelease=(--prerelease=false)
           [[ $VERSION != *-* ]] || prerelease=(--prerelease --latest=false)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/published"
-            gh release download "$TAG" --dir "$RUNNER_TEMP/published"
-            if ! diff -r "$assets" "$RUNNER_TEMP/published"; then
-              echo "FAIL the release $TAG exists with other files than this run built (diff above)" >&2
-              exit 1
-            fi
-            if [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]; then
-              gh release edit "$TAG" --draft=false ${prerelease[@]+"${prerelease[@]}"}
-            fi
-            echo "the release $TAG exists with this run's files"
+          # NAME STATE DIGEST lines for the release's files (DIGEST "sha256:..." or empty); a failed call stops the step.
+          list_assets() { gh release view "$TAG" --json assets --jq '.assets[] | [.name, .state, (.digest // "")] | @tsv'; }
+          # shellcheck disable=SC2016 # $ENV.TAG is jq's
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == $ENV.TAG) | .id')
+          count=$(grep -c . <<<"$releases" || true)
+          ((count <= 1)) || fail "$count releases have the tag $TAG; delete the ones an earlier try left"
+          if ((count == 0)); then
+            gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes" "${prerelease[@]}" "$assets"/*
           else
-            gh release create "$TAG" --verify-tag --title "Silo Direct $VERSION" --notes-file "$RUNNER_TEMP/release/notes.md" \
-              ${prerelease[@]+"${prerelease[@]}"} "$assets"/*
+            draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            published=$RUNNER_TEMP/published
+            mkdir -p "$published"
+            listing=$(list_assets)
+            unfinished=()
+            # A finished file is compared by the SHA-256 digest GitHub reports, or downloaded and compared without one; either
+            # way a copy of this run's file in $published marks it present.
+            [[ $draft == true ]] && remedy="delete the draft release, then re-run this job" || remedy="publish a new version"
+            while IFS=$'\t' read -r name state digest; do
+              [[ -n $name ]] || continue
+              [[ -f $assets/$name ]] || fail "the release $TAG holds $name, which this run did not build: $remedy"
+              if [[ $state != uploaded ]]; then
+                unfinished+=("$name")
+              elif [[ $digest == sha256:* ]]; then
+                [[ $digest == "sha256:$(sha256 "$assets/$name")" ]] || fail "the release $TAG holds a $name that differs from this run's: $remedy"
+                cp "$assets/$name" "$published/$name"
+              else
+                gh release download "$TAG" --pattern "$name" --dir "$published"
+                cmp -s "$assets/$name" "$published/$name" || fail "the release $TAG holds a $name that differs from this run's: $remedy"
+              fi
+            done <<<"$listing"
+            if [[ $draft == true ]]; then
+              for name in ${unfinished[@]+"${unfinished[@]}"}; do
+                echo "deleting $name, whose upload an earlier try did not finish"
+                gh release delete-asset "$TAG" "$name" --yes
+              done
+              missing=()
+              for file in "$assets"/*; do
+                [[ -f $published/${file##*/} ]] || missing+=("$file")
+              done
+              ((${#missing[@]} == 0)) || gh release upload "$TAG" "${missing[@]}"
+              # Publishing cannot be undone, so the draft must now hold exactly this run's files, all uploaded.
+              listing=$(list_assets)
+              [[ $(cut -f1 <<<"$listing" | sort) == "$(for file in "$assets"/*; do echo "${file##*/}"; done | sort)" ]] ||
+                fail "the draft $TAG holds other files than this run built: $(cut -f1 <<<"$listing" | tr '\n' ' '): $remedy"
+              while IFS=$'\t' read -r name state digest; do
+                [[ $state == uploaded ]] || fail "the upload of $name to the draft $TAG did not finish ($state): re-run this job"
+                [[ $digest != sha256:* || $digest == "sha256:$(sha256 "$assets/$name")" ]] || fail "the draft $TAG holds a $name with digest $digest: $remedy"
+              done <<<"$listing"
+              gh release edit "$TAG" --title "$title" --notes-file "$notes" --draft=false "${prerelease[@]}"
+              echo "completed and published the draft release $TAG an earlier try left"
+            else
+              ((${#unfinished[@]} == 0)) || fail "the published release $TAG holds unfinished uploads: ${unfinished[*]}: $remedy"
+              for file in "$assets"/*; do
+                [[ -f $published/${file##*/} ]] || fail "the published release $TAG lacks ${file##*/}: $remedy"
+              done
+              body=$(gh release view "$TAG" --json body --jq .body)
+              [[ $(tr -d '\r' <<<"$body") == "$(tr -d '\r' <"$notes")" ]] || fail "the published release $TAG has other notes than this run wrote: $remedy"
+              echo "the release $TAG is published with this run's files and notes"
+            fi
           fi
           gh release view "$TAG" --json url --jq .url
 
