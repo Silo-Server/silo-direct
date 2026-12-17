@@ -32,7 +32,9 @@ go build -o "$out/bin/" golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd
 # -trimpath, as scripts/build-apple.sh passes to go build: without it the library names the module cache, this checkout and
 # gomobile's temporary folder, whose random name made every build differ. One path stays: gomobile binds from a generated
 # module that replaces this module with the checkout's folder, and Go records that replacement in the library's build
-# information, so two checkouts at different paths still build different bytes.
+# information, so two checkouts at different paths still build different bytes. That holds for the library in the published
+# AAR, which the Android plugin strips (scripts/build-aar.sh); the unstripped one in OUT_DIR/silodirect.aar also keeps the
+# NDK's include folders in its C debug information.
 PATH="$out/bin:$PATH" gomobile bind -v -trimpath \
 	-target=android/arm64,android/arm,android/amd64 \
 	-androidapi 24 \
