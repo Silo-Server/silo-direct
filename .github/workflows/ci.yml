@@ -3,9 +3,21 @@ name: CI
 on:
   push:
   pull_request:
+  # release.yml runs these jobs on the commit it releases, with the release's version, and publishes what they built.
+  workflow_call:
+    inputs:
+      version:
+        description: The release's version, such as 0.1.0. The jobs build it, and upload the XCFramework zip and the AAR's files.
+        type: string
+        required: true
 
 permissions:
   contents: read
+
+# The version the AAR is published as and the stand-in release tag is named after: the release's, or 0.0.0-dev on a push or
+# pull request.
+env:
+  VERSION: ${{ inputs.version || '0.0.0-dev' }}
 
 # A newer push to the same branch or pull request cancels the run it supersedes. Each run on main has a group of its own, so no
 # run there is cancelled or held back, and every commit on main keeps its own result.
@@ -16,9 +28,10 @@ concurrency:
 jobs:
   # Builds the C ABI as a c-archive for every Apple slice, tvOS first (stock Go building for tvOS is unproven, and a failure there
   # stops the build), links a minimal C program against each archive with the slice's SDK, and packs the slices as an XCFramework.
-  # It links the package beside a second static XCFramework whose module map sits at the root of its headers, as an app that
-  # also links LibDovi does. Then it checks the Swift package's copy of shunpike's glue, runs the package's checks on the iOS
-  # simulator, and builds the example app against the package for every slice and archives it, so each XCFramework slice, the
+  # It links the package beside a second static XCFramework whose module map sits at the root of its headers, as an app that also
+  # links LibDovi does, and resolves it by URL and version from a stand-in of a release tag, as an app resolves a release
+  # (scripts/check-swift-release.sh). Then it checks the Swift package's copy of shunpike's glue, runs the package's checks on the
+  # iOS simulator, and builds the example app against the package for every slice and archives it, so each XCFramework slice, the
   # module map's link lines and the privacy manifest are proven by a real consumer. One job for all of it: macos-26 runners are
   # slow to assign, and these steps share the five-slice build. Only macOS with Xcode can run any of it; the Linux jobs below run
   # every other check.
@@ -40,6 +53,8 @@ jobs:
         run: scripts/build-xcframework.sh "$RUNNER_TEMP/xcframework"
       - name: The package beside a second static XCFramework
         run: scripts/check-apple-consumer.sh "$RUNNER_TEMP/consumer"
+      - name: The Swift package as a release tag carries it, resolved by URL and version
+        run: scripts/check-swift-release.sh "$RUNNER_TEMP/swift-release" "$VERSION" "$RUNNER_TEMP/xcframework/SiloDirectC.xcframework.zip"
       - name: Key store and client checks on the iOS simulator
         run: scripts/run-apple-checks.sh "$RUNNER_TEMP/checks"
       - name: Example app, every slice
@@ -69,6 +84,25 @@ jobs:
             exit 1
           fi
           echo "ok two builds made the same zip, checksum $(cat "$first/checksum.txt"), and the archives hold no path of this machine"
+      - name: The toolchain, for the release notes
+        if: inputs.version
+        run: |
+          {
+            echo "xcode=$(xcodebuild -version | awk 'NR == 1 { v = $0 } NR == 2 { print v " (" $3 ")" }')"
+            echo "go=$(go env GOVERSION)"
+          } >"$RUNNER_TEMP/xcframework/toolchain.txt"
+          cat "$RUNNER_TEMP/xcframework/toolchain.txt"
+      - name: Upload the XCFramework zip for the release
+        if: inputs.version
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple
+          path: |
+            ${{ runner.temp }}/xcframework/SiloDirectC.xcframework.zip
+            ${{ runner.temp }}/xcframework/checksum.txt
+            ${{ runner.temp }}/xcframework/toolchain.txt
+          if-no-files-found: error
+          retention-days: 30
       - name: Job summary
         if: always()
         run: |
@@ -153,7 +187,8 @@ jobs:
   # emulator of one API level, it runs the library's instrumented tests and the example app in its three modes, each script
   # booting its own emulator as it does on a developer's machine. One job per API level: each gets a fresh runner with room for
   # one system image, and a failure on one level still reports the other. The build and the alignment check come before the
-  # system image download, so a broken build goes red in minutes. A failed test step still lets the example steps run.
+  # system image download, so a broken build goes red in minutes. A failed test step still lets the example steps run. On API 36
+  # an app also resolves the AAR, with Gradle's dependency verification, from a Maven folder and from a release's layout.
   android:
     name: android (API ${{ matrix.api }})
     runs-on: ubuntu-24.04
@@ -165,12 +200,13 @@ jobs:
     env:
       GOTOOLCHAIN: local
       GOWORK: "off"
-      AAR_VERSION: 0.0.0-dev
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # For a release, API 24 builds without the Go build cache, so release.yml compares two builds that compiled apart.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+          cache: ${{ !(inputs.version && matrix.api == 24) }}
           cache-dependency-path: go.sum
       - name: SDK tools on PATH, the pinned NDK
         run: |
@@ -185,12 +221,30 @@ jobs:
             "$sdkmanager" --install "ndk;$ndk"
           fi
       - name: AAR
-        run: scripts/build-aar.sh "$RUNNER_TEMP/aar" "$AAR_VERSION"
+        run: scripts/build-aar.sh "$RUNNER_TEMP/aar" "$VERSION"
       - name: 16 KB alignment of the published AAR's native libraries
         run: |
           lib=$RUNNER_TEMP/aar-jni
-          unzip -q -o "$RUNNER_TEMP/aar/repo/org/siloserver/direct-android/$AAR_VERSION/direct-android-$AAR_VERSION.aar" 'jni/*' -d "$lib"
+          unzip -q -o "$RUNNER_TEMP/aar/repo/org/siloserver/direct-android/$VERSION/direct-android-$VERSION.aar" 'jni/*' -d "$lib"
           scripts/check-elf-align.sh "$lib/jni/arm64-v8a/libgojni.so" "$lib/jni/armeabi-v7a/libgojni.so" "$lib/jni/x86_64/libgojni.so"
+      # One API level is enough: the build is the same on both, and these checks need no emulator.
+      - name: An app resolves the AAR from a Maven folder and from the release's layout
+        if: matrix.api == 36
+        run: |
+          scripts/check-android-consumer.sh "$RUNNER_TEMP/consumer-maven" maven "$RUNNER_TEMP/aar/repo" "$VERSION"
+          layout=$RUNNER_TEMP/release-layout/v$VERSION
+          mkdir -p "$layout"
+          cp "$RUNNER_TEMP/aar/repo/org/siloserver/direct-android/$VERSION/direct-android-$VERSION".{aar,module,pom} "$layout/"
+          scripts/check-android-consumer.sh "$RUNNER_TEMP/consumer-release" release "$RUNNER_TEMP/release-layout" "$VERSION"
+      # Both API levels upload their build, so release.yml can compare two builds of the commit from two runners.
+      - name: Upload the AAR, its POM and its module file for the release
+        if: inputs.version
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-api${{ matrix.api }}
+          path: ${{ runner.temp }}/aar/repo/org/siloserver/direct-android/${{ env.VERSION }}/
+          if-no-files-found: error
+          retention-days: 30
       - name: KVM, the emulator and the API ${{ matrix.api }} system image
         id: emulator
         run: |
@@ -206,10 +260,10 @@ jobs:
         run: scripts/run-android-tests.sh "$RUNNER_TEMP/tests" "$RUNNER_TEMP/aar" ${{ matrix.api }}
       - name: Example app, direct
         if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
-        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-direct" "$RUNNER_TEMP/aar/repo" "$AAR_VERSION" ${{ matrix.api }} direct
+        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-direct" "$RUNNER_TEMP/aar/repo" "$VERSION" ${{ matrix.api }} direct
       - name: Example app, local network denied
         if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
-        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-denied" "$RUNNER_TEMP/aar/repo" "$AAR_VERSION" ${{ matrix.api }} local-denied
+        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-denied" "$RUNNER_TEMP/aar/repo" "$VERSION" ${{ matrix.api }} local-denied
       - name: Example app, local network timeout
         if: ${{ !cancelled() && steps.emulator.outcome == 'success' }}
-        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-timeout" "$RUNNER_TEMP/aar/repo" "$AAR_VERSION" ${{ matrix.api }} local-timeout
+        run: scripts/run-example-android.sh "$RUNNER_TEMP/example-timeout" "$RUNNER_TEMP/aar/repo" "$VERSION" ${{ matrix.api }} local-timeout

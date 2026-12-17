@@ -83,6 +83,20 @@ afterEvaluate {
                 artifactId = "direct-android"
                 version = publishVersion.get()
                 from(components["release"])
+                pom {
+                    name.set("Silo Direct for Android")
+                    description.set("Carries Silo media over a Direct connection: SiloDirectClient over a Go library.")
+                    url.set("https://github.com/Silo-Server/silo-direct")
+                    licenses {
+                        license {
+                            name.set("BSD-3-Clause")
+                            url.set("https://github.com/Silo-Server/silo-direct/blob/main/LICENSE")
+                        }
+                    }
+                    scm {
+                        url.set("https://github.com/Silo-Server/silo-direct")
+                    }
+                }
             }
         }
         repositories {

@@ -1,0 +1,241 @@
+name: Release
+
+# Builds a release on GitHub's runners, checks it and publishes it. Run it from the Actions tab or with
+# `gh workflow run release.yml -f version=X.Y.Z [-f publish=true]` on main:
+#
+#   - checks: every CI job (ci.yml) on this commit, building the AAR as version X.Y.Z, so the files published are the
+#     files the CI checks ran on. Those checks include an app that resolves the Swift package by URL and version from a
+#     stand-in of the release tag, and an app that resolves the AAR from the release's layout, both before anything is
+#     published.
+#   - apple-rebuild: a second XCFramework build on another runner, from an empty Go build cache, to compare.
+#   - package: scripts/release-assemble.sh puts the files, the release commit's Package.swift and the notes together, and
+#     uploads them as the run's "release" artifact. Without publish this is the end: a dry run publishes nothing.
+#   - publish: commits Package.swift at the root on top of this commit, tags that commit vX.Y.Z, pushes the tag and creates
+#     the GitHub release with the files. The release commit is on no branch; the tag is its only name.
+#   - verify-apple, verify-android: an app resolves the published release, by URL and version, and links it.
+#
+# A pull request that changes this file runs it too, as a dry run of version 0.0.0-pr.N.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, such as 0.1.0. The tag is v<version>.
+        required: true
+        type: string
+      publish:
+        description: Publish the release. Off is a dry run, which builds and checks everything and publishes nothing.
+        required: true
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release-*.sh
+
+permissions:
+  contents: read
+
+# One release run at a time. A newer push to a pull request cancels its older dry run. The group differs from the one
+# ci.yml computes when this workflow calls it, so neither waits for the other.
+concurrency:
+  group: silo-direct-release-${{ github.event_name == 'pull_request' && github.ref || 'dispatch' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The version, and whether this run may publish it
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [[ $EVENT == pull_request ]]; then
+            version=0.0.0-pr.$PR_NUMBER
+            publish=false
+          else
+            version=$INPUT_VERSION
+            publish=$INPUT_PUBLISH
+          fi
+          # A semantic version, which SwiftPM, Go and Gradle all order the same way.
+          if ! [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "FAIL the version is not MAJOR.MINOR.PATCH with an optional -PRERELEASE: $version" >&2
+            exit 1
+          fi
+          if [[ $publish == true ]]; then
+            if [[ $GITHUB_REF != refs/heads/main ]]; then
+              echo "FAIL a release is published from main, not $GITHUB_REF" >&2
+              exit 1
+            fi
+            if [[ -n $(git ls-remote --tags origin "refs/tags/v$version") ]]; then
+              echo "FAIL the tag v$version exists. To finish a run that pushed it and then failed, re-run that run's failed jobs." >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "publish=$publish" >>"$GITHUB_OUTPUT"
+          echo "version $version, publish $publish, commit $GITHUB_SHA"
+
+  checks:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  # Without the Go build cache CI restores, so this build compiles everything on its own runner.
+  apple-rebuild:
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: XCFramework
+        run: scripts/build-xcframework.sh "$RUNNER_TEMP/xcframework"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-rebuild
+          path: ${{ runner.temp }}/xcframework/checksum.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  package:
+    needs: [prepare, checks, apple-rebuild]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/built
+      - name: The release's files, Package.swift and notes
+        run: scripts/release-assemble.sh "$RUNNER_TEMP/built" "$VERSION" "$RUNNER_TEMP/release" "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Job summary
+        run: cat "$RUNNER_TEMP/release/notes.md" >>"$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [prepare, package]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: v${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+      # The commit and the tag take the built commit's date and a fixed author, so a rerun of this job makes the same objects
+      # and finds its own tag instead of failing on it.
+      - name: Tag the release commit
+        run: |
+          date=$(git log -1 --format=%cI HEAD)
+          export GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+          export GIT_AUTHOR_DATE=$date GIT_COMMITTER_DATE=$date
+          cp "$RUNNER_TEMP/release/Package.swift" Package.swift
+          git add Package.swift
+          git commit --quiet -F - <<EOF
+          release: Silo Direct $VERSION
+
+          Package.swift at the root names SiloDirectC.xcframework.zip of the GitHub
+          release $TAG by URL and checksum, so SwiftPM can resolve this tag. The rest
+          of the tree is commit $GITHUB_SHA, which the release was built from.
+          EOF
+          git tag -a "$TAG" -m "Silo Direct $VERSION"
+          commit=$(git rev-parse HEAD)
+          remote=$(git ls-remote --tags origin | awk -v ref="refs/tags/$TAG^{}" '$2 == ref { print $1 }')
+          if [[ -z $remote ]]; then
+            git push origin "refs/tags/$TAG"
+          elif [[ $remote != "$commit" ]]; then
+            echo "FAIL the tag $TAG exists and names $remote, not this release commit $commit" >&2
+            exit 1
+          else
+            echo "the tag $TAG exists and names this release commit, from an earlier try of this job"
+          fi
+          echo "$TAG names $commit, on top of $GITHUB_SHA"
+      # A rerun of this job after the release was created checks that it holds these files, publishes it if an earlier try
+      # left it a draft, and goes on to the checks.
+      - name: Create the GitHub release
+        run: |
+          assets=$RUNNER_TEMP/release/assets
+          # A version with a pre-release part is published as a pre-release and does not become the latest release.
+          prerelease=()
+          [[ $VERSION != *-* ]] || prerelease=(--prerelease --latest=false)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/published"
+            gh release download "$TAG" --dir "$RUNNER_TEMP/published"
+            if ! diff -r "$assets" "$RUNNER_TEMP/published"; then
+              echo "FAIL the release $TAG exists with other files than this run built (diff above)" >&2
+              exit 1
+            fi
+            if [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]; then
+              gh release edit "$TAG" --draft=false ${prerelease[@]+"${prerelease[@]}"}
+            fi
+            echo "the release $TAG exists with this run's files"
+          else
+            gh release create "$TAG" --verify-tag --title "Silo Direct $VERSION" --notes-file "$RUNNER_TEMP/release/notes.md" \
+              ${prerelease[@]+"${prerelease[@]}"} "$assets"/*
+          fi
+          gh release view "$TAG" --json url --jq .url
+
+  verify-apple:
+    needs: [prepare, publish]
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: An app resolves the published Swift package by URL and version and links it
+        run: scripts/check-apple-consumer.sh "$RUNNER_TEMP/consumer" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$VERSION"
+
+  verify-android:
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: An app resolves the published AAR from the release and verifies it
+        run: scripts/check-android-consumer.sh "$RUNNER_TEMP/consumer" release "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download" "$VERSION"
+      - name: The files the app fetched are the ones SHA256SUMS lists
+        run: |
+          gh release download "v$VERSION" --pattern SHA256SUMS --dir "$RUNNER_TEMP/sums"
+          cd "$RUNNER_TEMP/consumer/fetched"
+          grep -E " direct-android-$VERSION\.(aar|module)\$" "$RUNNER_TEMP/sums/SHA256SUMS" | sha256sum --check

@@ -2,10 +2,13 @@
 # Builds a throwaway package that links the Swift package beside a second static-library XCFramework, for the iOS simulator,
 # and fails when the build fails.
 #
-# Usage: scripts/check-apple-consumer.sh OUT_DIR
+# Usage: scripts/check-apple-consumer.sh OUT_DIR [URL VERSION]
 #   OUT_DIR  receives neighbor/ (the second XCFramework), consumer/ (the package) and derived/ (xcodebuild's derived data)
+#   URL      depend on the package the way an app does, by the URL of its git repository and exactly VERSION, instead of
+#            on apple/ by path: https://github.com/Silo-Server/silo-direct for a published release, or the file:// URL of
+#            the stand-in that scripts/check-swift-release.sh tags before one is published
 #
-# Needs apple/SiloDirectC.xcframework (scripts/build-xcframework.sh) and macOS with Xcode.
+# Needs macOS with Xcode, and without URL apple/SiloDirectC.xcframework (scripts/build-xcframework.sh).
 #
 # Xcode copies the headers of every static-library XCFramework a target links into one include/ folder. The second
 # XCFramework here puts its module.modulemap at the root of its Headers, as LibDovi's does, so if SiloDirectC put its own
@@ -13,20 +16,36 @@
 # second XCFramework, so only this check sees that.
 set -euo pipefail
 
-out=${1:?usage: check-apple-consumer.sh OUT_DIR}
+out=${1:?usage: check-apple-consumer.sh OUT_DIR [URL VERSION]}
+url=${2:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
-[[ -d $root/apple/SiloDirectC.xcframework ]] || {
-	echo "FAIL check-apple-consumer: apple/SiloDirectC.xcframework does not exist: run scripts/build-xcframework.sh" >&2
-	exit 1
-}
-# The checkout's path goes into a Swift string literal below.
-[[ $root != *[\"\\]* ]] || {
-	echo "FAIL check-apple-consumer: the checkout's path holds a quote or a backslash: $root" >&2
-	exit 1
-}
+if [[ -n $url ]]; then
+	version=${3:?usage: check-apple-consumer.sh OUT_DIR [URL VERSION]}
+	dependency=".package(url: \"$url\", exact: \"$version\")"
+	# SwiftPM names a package it resolves by URL after the URL's last component.
+	identity=${url%/}
+	identity=${identity##*/}
+	identity=${identity%.git}
+	echo "-- the package from $url, version $version"
+else
+	[[ -d $root/apple/SiloDirectC.xcframework ]] || {
+		echo "FAIL check-apple-consumer: apple/SiloDirectC.xcframework does not exist: run scripts/build-xcframework.sh" >&2
+		exit 1
+	}
+	dependency=".package(path: \"$root/apple\")"
+	# SwiftPM names a path package by its folder.
+	identity=apple
+fi
+# The path, the URL and the version go into Swift string literals below.
+for value in "$root" "$url" "${version:-}"; do
+	[[ $value != *[\"\\]* ]] || {
+		echo "FAIL check-apple-consumer: a quote or a backslash would break the manifest: $value" >&2
+		exit 1
+	}
+done
 
 echo "-- a second static XCFramework, Neighbor, with its module map at the root of Headers"
 neighbor=$out/neighbor
@@ -45,7 +64,6 @@ consumer=$out/consumer
 rm -rf "$consumer"
 mkdir -p "$consumer/Sources/Consumer"
 cp -R "$neighbor/Neighbor.xcframework" "$consumer/Neighbor.xcframework"
-# SwiftPM names a path package by its folder, so the product is in package "apple".
 cat >"$consumer/Package.swift" <<EOF
 // swift-tools-version: 6.0
 import PackageDescription
@@ -53,10 +71,10 @@ import PackageDescription
 let package = Package(
     name: "Consumer",
     platforms: [.iOS(.v18)],
-    dependencies: [.package(path: "$root/apple")],
+    dependencies: [$dependency],
     targets: [
         .binaryTarget(name: "Neighbor", path: "Neighbor.xcframework"),
-        .executableTarget(name: "Consumer", dependencies: [.product(name: "SiloDirect", package: "apple"), "Neighbor"]),
+        .executableTarget(name: "Consumer", dependencies: [.product(name: "SiloDirect", package: "$identity"), "Neighbor"]),
     ],
     swiftLanguageModes: [.v5]
 )
