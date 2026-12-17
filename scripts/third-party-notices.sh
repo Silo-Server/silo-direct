@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Writes the third-party notices of the Go code the bundle's binaries link: the license files of every module whose
 # packages go into the Apple archive or the Android library, the Go distribution's own, and the copyright notices in source
-# file headers that no license file covers.
+# file comments that no license file covers.
 #
 # Usage: scripts/third-party-notices.sh OUT_FILE
 #        scripts/third-party-notices.sh --check FILE
@@ -18,34 +18,40 @@
 # A module in go.mod that no shipped package imports (a test or tool dependency) is not listed, because no binary carries it.
 #
 # Per module it copies the license files at the module's root (LICENSE*, LICENCE*, COPYING*, NOTICE*, PATENTS*, any case)
-# and any in a folder between the root and a linked package (such as a forked package that keeps its own license), and
-# fails when a module has none. A replaced module is listed under its own path with the replacement's license files, since
-# the replacement's code is what links. The license name in the index is read from the root file's text; the text is what
-# counts.
+# and any in a folder between the root and a linked package or a file a package embeds (such as a forked package that keeps
+# its own license), and fails when a module has none. A replaced module is listed under its own path with the replacement's
+# license files, since the replacement's code is what links. The license name in the index is read from the root file's
+# text; the text is what counts.
 #
-# Some code carries its notice only in its files' header comments, such as assembly derived from another project. So the
-# script reads the header comment of every file the binaries compile, the standard library's included, and collects the
-# holders its Copyright lines name. A holder that no license file in the output names gets the header of the first file
-# that names it, in the last section.
+# Some code carries its notice only in comments, such as assembly derived from another project or a function ported from
+# another library. So the script reads every comment of every file the binaries compile, the standard library's included,
+# and takes the holder from each Copyright line. A holder that no Copyright line of a license file in the output names gets
+# the comment that names it, from the first file that does, in the last section.
 #
-# It runs with the Go that go.mod names (its toolchain line, else its go line) and with GOWORK=off, as the builds do. The
-# output names no path on the machine that ran it, so it is the same wherever the module cache is.
+# It runs with the Go that go.mod names (its toolchain line, else its go line; CI and the release build with that version)
+# and with GOWORK=off, as CI does, and fails when the Go in use is another. The output names no path on the machine that ran
+# it, so it is the same wherever the module cache is.
 set -euo pipefail
+export LC_ALL=C
 
+usage="usage: third-party-notices.sh OUT_FILE | --check FILE"
+check=
+if [[ ${1:-} == --check ]]; then
+	check=${2:?$usage}
+	check=$(cd "$(dirname "$check")" && pwd)/$(basename "$check")
+else
+	out=${1:?$usage}
+	out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
+fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-check=
-if [[ ${1:-} == --check ]]; then
-	check=${2:?usage: third-party-notices.sh --check FILE}
-else
-	out=${1:?usage: third-party-notices.sh OUT_FILE}
-fi
-
-# The Go version decides the standard library and the version build tags, so it is the one go.mod names.
+# The Go version decides the standard library and the version build tags, so it is the one go.mod names. GOTOOLCHAIN=local,
+# as CI sets it, means the Go installed must already be that one.
 want=$(sed -n 's/^toolchain //p' go.mod)
 [[ -n $want ]] || want=go$(sed -n 's/^go //p' go.mod)
-export GOWORK=off GOTOOLCHAIN=$want
+export GOWORK=off
+[[ ${GOTOOLCHAIN:-} == local ]] || export GOTOOLCHAIN=$want
 goversion=$(go env GOVERSION)
 [[ $goversion == "$want" ]] || {
 	echo "FAIL third-party-notices: go is $goversion, not the $want go.mod names" >&2
@@ -66,18 +72,19 @@ targets=(
 
 # One line per linked package, its fields split by "|" (not a tab: read joins adjacent tabs, and the two replacement fields
 # are empty for most modules; no module path, version, folder or file name holds a "|"):
-# MODULE|VERSION|REPLACEMENT|REPLACEMENT_VERSION|MODULE_DIR|PACKAGE_DIR|FILES
-# MODULE is "std" for the standard library. FILES lists, space-separated, every file the package compiles.
+# MODULE|VERSION|REPLACEMENT|REPLACEMENT_VERSION|MODULE_DIR|PACKAGE_DIR|SOURCES|OTHER
+# MODULE is "std" for the standard library. SOURCES lists, space-separated, every source file the package compiles; OTHER
+# the files it embeds and the object files it links, whose folders are searched for license files.
 # shellcheck disable=SC2016 # the braces are Go template actions, not shell expansions
-format='{{if .Standard}}std|||||{{.Dir}}{{else if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{with .Module.Replace}}{{.Path}}|{{.Version}}{{else}}|{{end}}|{{.Module.Dir}}|{{.Dir}}{{end}}|{{range .GoFiles}} {{.}}{{end}}{{range .CgoFiles}} {{.}}{{end}}{{range .SFiles}} {{.}}{{end}}{{range .CFiles}} {{.}}{{end}}{{range .CXXFiles}} {{.}}{{end}}{{range .MFiles}} {{.}}{{end}}{{range .HFiles}} {{.}}{{end}}'
+format='{{if .Standard}}std|||||{{.Dir}}{{else if .Module}}{{.Module.Path}}|{{.Module.Version}}|{{with .Module.Replace}}{{.Path}}|{{.Version}}{{else}}|{{end}}|{{.Module.Dir}}|{{.Dir}}{{end}}|{{range .GoFiles}} {{.}}{{end}}{{range .CgoFiles}} {{.}}{{end}}{{range .SFiles}} {{.}}{{end}}{{range .CFiles}} {{.}}{{end}}{{range .CXXFiles}} {{.}}{{end}}{{range .MFiles}} {{.}}{{end}}{{range .HFiles}} {{.}}{{end}}|{{range .EmbedFiles}} {{.}}{{end}}{{range .SysoFiles}} {{.}}{{end}}'
 graph=$(
 	for target in "${targets[@]}"; do
 		read -r platform pkgs <<<"$target"
 		# shellcheck disable=SC2086 # pkgs is a list of package patterns
 		CGO_ENABLED=1 GOOS=${platform%/*} GOARCH=${platform#*/} go list -deps -f "$format" $pkgs || exit 1
-	done | awk -F'|' -v main="$main" '$1 != "" && $1 != main' | LC_ALL=C sort -u
+	done | awk -F'|' -v main="$main" '$1 != "" && $1 != main' | sort -u
 )
-packages=$(awk -F'|' '$1 != "std"' <<<"$graph" | cut -d'|' -f1-6 | LC_ALL=C sort -u)
+packages=$(awk -F'|' '$1 != "std"' <<<"$graph" | sort -u)
 [[ -n $packages ]] || {
 	echo "FAIL third-party-notices: go list found no third-party package" >&2
 	exit 1
@@ -87,7 +94,7 @@ packages=$(awk -F'|' '$1 != "std"' <<<"$graph" | cut -d'|' -f1-6 | LC_ALL=C sort
 license_files() {
 	# A source file such as license_test.go is not one.
 	find "$1" -maxdepth 1 -type f | sed 's|.*/||' | grep -iE '^(licen[cs]e|copying|notice|patents)([._-].*)?$' |
-		grep -viE '\.(go|s|c|h|cc|py|sh|json|ya?ml|toml)$' | LC_ALL=C sort || true
+		grep -viE '\.(go|s|c|h|cc|py|sh|json|ya?ml|toml)$' | sort || true
 }
 
 # license_name FILE: the license a root license file holds, by its distinctive wording.
@@ -107,81 +114,115 @@ license_name() {
 	esac
 }
 
-# The header comment of each file, as awk reads it: the lines before the first one that is neither blank nor a comment, at
-# most 200. header_holders prints MODULE|MODULE_DIR|FILE|HOLDER for each Copyright line in a header (a line where Copyright
-# is followed by "(c)", "©" or a year; "retain copyright notices" in a license's conditions is not one), with the holder
-# stripped of the years, "(c)" and "All rights reserved". header_text FILE prints one file's header as it stands.
-header_awk='
-function header_line(t) {
+# The awk functions both scans share. A Copyright line is one where "Copyright" is followed by "(c)", "©", a year or "The",
+# or an SPDX-FileCopyrightText tag ("retain copyright notices" in a license's conditions is not one). holder() takes the
+# holder from it: without the years, "(c)" and "All rights reserved", and the whole line when nothing else is left (a
+# holder on the next line).
+holder_awk='
+function is_copyright(line) {
+	return line ~ /Copyright[ \t:]*(\([Cc]\)|©|[0-9]|[Tt]he )/ || line ~ /SPDX-FileCopyrightText:/
+}
+function holder(line,    h) {
+	sub(/\r$/, "", line)
+	h = line
+	if (h ~ /SPDX-FileCopyrightText:/) sub(/^.*SPDX-FileCopyrightText:[ \t]*/, "", h)
+	else sub(/^.*Copyright[ \t:]*/, "", h)
+	sub(/\*\/.*$/, "", h)
+	gsub(/\([Cc]\)|©/, "", h)
+	gsub(/[0-9][0-9][0-9][0-9]([ \t]*[-,][ \t]*([0-9]+|present))*/, "", h)
+	gsub(/[Aa]ll [Rr]ights [Rr]eserved\.?/, "", h)
+	gsub(/[ \t]+/, " ", h)
+	gsub(/\|/, "/", h)
+	sub(/^[ ,.:;-]+/, "", h)
+	sub(/[ ,.;]+$/, "", h)
+	if (h == "") {
+		h = line
+		sub(/^[ \t\/*#]+/, "", h)
+		gsub(/[ \t]+/, " ", h)
+		gsub(/\|/, "/", h)
+	}
+	return h
+}
+'
+# The comments of a source file, as comment_awk reads it: runs of lines that are // comments or inside /* */, a run ending
+# at a blank line or code. comment_holders reads MODULE|MODULE_DIR|FILE lines and prints HOLDER|MODULE|MODULE_DIR|FILE|LINE
+# for each Copyright line in a comment, LINE being where that comment starts. comment_text FILE LINE prints the comment that
+# starts at LINE.
+comment_awk='
+function comment_line(t) {
+	sub(/\r$/, "", t)
 	sub(/^[ \t]+/, "", t)
 	if (inblock) {
 		if (index(t, "*/")) inblock = 0
 		return 1
 	}
-	if (t == "" || t ~ /^\/\//) return 1
+	if (t ~ /^\/\//) return 1
 	if (t ~ /^\/\*/) {
 		if (!index(substr(t, 3), "*/")) inblock = 1
 		return 1
 	}
 	return 0
 }
-function holder(line,    h) {
-	h = line
-	sub(/^.*[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt][ \t]*/, "", h)
-	sub(/\*\/.*$/, "", h)
-	gsub(/\([Cc]\)|©/, "", h)
-	gsub(/[0-9][0-9][0-9][0-9]([ \t]*[-,][ \t]*([0-9][0-9][0-9][0-9]|present))*/, "", h)
-	gsub(/[Aa]ll [Rr]ights [Rr]eserved\.?/, "", h)
-	gsub(/[ \t]+/, " ", h)
-	sub(/^[ ,.:;-]+/, "", h)
-	sub(/[ ,.;]+$/, "", h)
-	return h
-}
 '
-header_holders() {
-	awk -F'|' "$header_awk"'
+comment_holders() {
+	awk -F'|' "$holder_awk$comment_awk"'
 		{
-			inblock = 0; n = 0
-			while (n < 200 && (getline line < $3) > 0) {
+			inblock = 0; previous = 0; n = 0; start = 0
+			while ((getline line < $3) > 0) {
 				n++
-				if (!header_line(line)) break
-				if (line ~ /[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt][ \t]*(\([Cc]\)|©|[0-9])/) {
-					h = holder(line)
-					if (h != "") print $1 "|" $2 "|" $3 "|" h
-				}
+				if (n == 1) sub(/^\357\273\277/, "", line)
+				if (!comment_line(line)) { previous = 0; continue }
+				if (!previous) start = n
+				previous = 1
+				if (is_copyright(line)) print holder(line) "|" $1 "|" $2 "|" $3 "|" start
 			}
 			close($3)
 		}'
 }
-header_text() {
-	awk "$header_awk"'
-		{ if (!header_line($0)) exit; print }
-		FNR == 200 { exit }' "$1"
+comment_text() {
+	awk -v want="$2" "$comment_awk"'
+		NR == 1 { sub(/^\357\273\277/, "") }
+		{
+			is = comment_line($0)
+			if (is && !previous) start = NR
+			previous = is
+			if (is && start == want) { sub(/\r$/, ""); print }
+			else if (start == want && NR > want) exit
+		}' "$1"
 }
 
-modules=$(cut -d'|' -f1 <<<"$packages" | LC_ALL=C sort -u)
+modules=$(cut -d'|' -f1 <<<"$packages" | sort -u)
 
 index=$(mktemp)
 texts=$(mktemp)
+licenses=$(mktemp)
+notices=$(mktemp)
 rendered=$(mktemp)
-trap 'rm -f "$index" "$texts" "$rendered"' EXIT
+trap 'rm -f "$index" "$texts" "$licenses" "$notices" "$rendered"' EXIT
 
 missing=()
 for module in $modules; do
 	rows=$(awk -F'|' -v m="$module" '$1 == m' <<<"$packages")
 	IFS='|' read -r _ version replacement replacement_version moddir _ <<<"$(head -n 1 <<<"$rows")"
 
-	# The folders to read: the module's root, then every folder between it and a linked package, each once.
+	# The folders to read: the module's root, then every folder between it and a linked package or a file a package
+	# embeds, each once.
 	dirs=(.)
-	while IFS= read -r pkgdir; do
-		rel=${pkgdir#"$moddir"}
-		rel=${rel#/}
-		while [[ -n $rel && $rel != . ]]; do
-			dirs+=("$rel")
-			[[ $rel == */* ]] && rel=${rel%/*} || rel=
+	while IFS='|' read -r pkgdir other; do
+		starts=("$pkgdir")
+		for file in $other; do
+			[[ $file == */* ]] && starts+=("$pkgdir/${file%/*}")
 		done
-	done < <(cut -d'|' -f6 <<<"$rows")
-	dirs_sorted=$(printf '%s\n' "${dirs[@]}" | LC_ALL=C sort -u)
+		for start in "${starts[@]}"; do
+			rel=${start#"$moddir"}
+			rel=${rel#/}
+			while [[ -n $rel && $rel != . ]]; do
+				dirs+=("$rel")
+				[[ $rel == */* ]] && rel=${rel%/*} || rel=
+			done
+		done
+	done < <(cut -d'|' -f6,8 <<<"$rows")
+	dirs_sorted=$(printf '%s\n' "${dirs[@]}" | sort -u)
 
 	found=()
 	while IFS= read -r dir; do
@@ -207,6 +248,7 @@ for module in $modules; do
 	[[ -z $replacement ]] || from="$module@$version, replaced by $replacement@$replacement_version"
 	printf -- '- %s: %s (%s)\n' "$from" "$name" "${found[*]}" >>"$index"
 	for file in "${found[@]}"; do
+		echo "$moddir/$file" >>"$licenses"
 		{
 			printf '\n================================================================================\n'
 			printf '%s: %s\n' "${replacement:-$module}" "$file"
@@ -223,50 +265,45 @@ fi
 
 go_files=()
 for file in LICENSE PATENTS; do
-	[[ -f $goroot/$file ]] && go_files+=("$file")
+	if [[ -f $goroot/$file ]]; then
+		go_files+=("$file")
+		echo "$goroot/$file" >>"$licenses"
+	fi
 done
 ((${#go_files[@]} > 0)) || {
 	echo "FAIL third-party-notices: no LICENSE in GOROOT ($goroot)" >&2
 	exit 1
 }
 
-# Every file the binaries compile, as MODULE|MODULE_DIR|FILE, then the holders their headers name.
-files=$(awk -F'|' -v goroot="$goroot" '{
-	moddir = $1 == "std" ? goroot : $5
+# The holders the license files name on their Copyright lines, lowercased: these are covered.
+# shellcheck disable=SC2016 # $0 is awk's
+covered=$(tr '\n' '\0' <"$licenses" | xargs -0 awk "$holder_awk"'is_copyright($0) { print tolower(holder($0)) }' | sort -u)
+# Every source file the binaries compile, as MODULE|MODULE_DIR|FILE ("Go" and GOROOT for the standard library), and the
+# holders their comments name, first file first.
+sources=$(awk -F'|' -v goroot="$goroot" '{
 	module = $1 == "std" ? "Go" : $1
+	moddir = $1 == "std" ? goroot : $5
 	n = split($7, names, " ")
 	for (i = 1; i <= n; i++) print module "|" moddir "|" $6 "/" names[i]
-}' <<<"$graph" | LC_ALL=C sort -u)
-holders=$(header_holders <<<"$files" | LC_ALL=C sort)
-
-# A holder is covered when a license file in the output names it.
-covered=$({
-	for file in "${go_files[@]}"; do cat "$goroot/$file"; done
-	cat "$texts"
-} | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]')
-notices=$(mktemp)
-trap 'rm -f "$index" "$texts" "$rendered" "$notices"' EXIT
-uncovered=0
-printed=
-while IFS= read -r holder; do
-	[[ -n $holder ]] || continue
-	lower=$(printf '%s' "$holder" | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]')
-	[[ $covered != *"$lower"* ]] || continue
-	uncovered=$((uncovered + 1))
-	IFS='|' read -r module moddir file _ <<<"$(awk -F'|' -v h="$holder" '$4 == h' <<<"$holders" | head -n 1)"
-	# One header can name several holders; it is printed once.
-	[[ $printed != *"|$file|"* ]] || continue
-	printed="$printed|$file|"
+}' <<<"$graph" | sort -u)
+holders=$(comment_holders <<<"$sources" | sort -t'|' -k2,2 -k4,4 -k5,5n)
+# The first comment for each holder that no license file names, each comment once.
+firsts=$(awk -F'|' 'NR == FNR { covered[$0] = 1; next }
+	{ key = tolower($1); if (key in covered || key in seen) next; seen[key] = 1; print }' \
+	<(echo "$covered") <(echo "$holders") | awk -F'|' '!printed[$4 "|" $5]++')
+uncovered=$(awk -F'|' 'NR == FNR { covered[$0] = 1; next } !(tolower($1) in covered) { print tolower($1) }' \
+	<(echo "$covered") <(echo "$holders") | sort -u | grep -c . || true)
+while IFS='|' read -r _ module moddir file line; do
+	[[ -n $file ]] || continue
 	rel=${file#"$moddir"/}
-	[[ $module != Go ]] || rel="Go $goversion: $rel"
-	[[ $module == Go ]] || rel="$module: $rel"
+	if [[ $module == Go ]]; then label="Go $goversion: $rel"; else label="$module: $rel"; fi
 	{
 		printf '\n================================================================================\n'
-		printf '%s (header)\n' "$rel"
+		printf '%s, the comment at line %s\n' "$label" "$line"
 		printf '================================================================================\n\n'
-		header_text "$file"
+		comment_text "$file" "$line"
 	} >>"$notices"
-done < <(cut -d'|' -f4 <<<"$holders" | LC_ALL=C sort -u)
+done <<<"$firsts"
 
 render() {
 	cat <<EOF
@@ -288,7 +325,7 @@ Modules ($(wc -l <"$index" | tr -d ' ')):
 
 $(cat "$index")
 
-Holders named only in source file headers: $uncovered, their headers in the last section.
+Holders named only in source file comments: $uncovered, their comments in the last section.
 EOF
 	for file in "${go_files[@]}"; do
 		printf '\n================================================================================\n'
@@ -299,10 +336,10 @@ EOF
 	cat "$texts"
 	if ((uncovered > 0)); then
 		printf '\n================================================================================\n'
-		printf 'Notices in source file headers\n'
+		printf 'Notices in source file comments\n'
 		printf '================================================================================\n\n'
-		printf 'Each header below names a copyright holder that no license file above names. It is the header of the first file\n'
-		printf 'the binaries compile that names that holder.\n'
+		printf 'Each comment below names a copyright holder that no license file above names on a Copyright line. It is the\n'
+		printf 'first comment naming that holder in the files the binaries compile.\n'
 		cat "$notices"
 	fi
 }
@@ -318,5 +355,5 @@ if [[ -n $check ]]; then
 	fi
 else
 	cp "$rendered" "$out"
-	echo "ok third-party-notices: $(wc -l <"$index" | tr -d ' ') modules, the Go distribution and $uncovered holders named only in source file headers in $out"
+	echo "ok third-party-notices: $(wc -l <"$index" | tr -d ' ') modules, the Go distribution and $uncovered holders named only in source file comments in $out"
 fi
