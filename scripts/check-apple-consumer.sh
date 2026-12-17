@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Builds a throwaway package that links the Swift package beside a second static-library XCFramework, for the iOS simulator,
+# and fails when the build fails.
+#
+# Usage: scripts/check-apple-consumer.sh OUT_DIR
+#   OUT_DIR  receives neighbor/ (the second XCFramework), consumer/ (the package) and derived/ (xcodebuild's derived data)
+#
+# Needs apple/SiloDirectC.xcframework (scripts/build-xcframework.sh) and macOS with Xcode.
+#
+# Xcode copies the headers of every static-library XCFramework a target links into one include/ folder. The second
+# XCFramework here puts its module.modulemap at the root of its Headers, as LibDovi's does, so if SiloDirectC put its own
+# there too the two would collide ("Multiple commands produce .../include/module.modulemap"). The example app links no
+# second XCFramework, so only this check sees that.
+set -euo pipefail
+
+out=${1:?usage: check-apple-consumer.sh OUT_DIR}
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+[[ -d $root/apple/SiloDirectC.xcframework ]] || {
+	echo "FAIL check-apple-consumer: apple/SiloDirectC.xcframework does not exist: run scripts/build-xcframework.sh" >&2
+	exit 1
+}
+
+echo "-- a second static XCFramework, Neighbor, with its module map at the root of Headers"
+neighbor=$out/neighbor
+rm -rf "$neighbor"
+mkdir -p "$neighbor/headers"
+printf 'int neighbor_answer(void) { return 42; }\n' >"$neighbor/neighbor.c"
+printf 'int neighbor_answer(void);\n' >"$neighbor/headers/neighbor.h"
+printf 'module Neighbor {\n    header "neighbor.h"\n    export *\n}\n' >"$neighbor/headers/module.modulemap"
+xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=18.0 -c "$neighbor/neighbor.c" -o "$neighbor/neighbor.o"
+libtool -static -o "$neighbor/libneighbor.a" "$neighbor/neighbor.o"
+xcodebuild -create-xcframework -library "$neighbor/libneighbor.a" -headers "$neighbor/headers" \
+	-output "$neighbor/Neighbor.xcframework" >/dev/null
+
+echo "-- the consumer: one executable that links SiloDirect and Neighbor"
+consumer=$out/consumer
+rm -rf "$consumer"
+mkdir -p "$consumer/Sources/Consumer"
+cp -R "$neighbor/Neighbor.xcframework" "$consumer/Neighbor.xcframework"
+# SwiftPM names a path package by its folder, so the product is in package "apple".
+cat >"$consumer/Package.swift" <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Consumer",
+    platforms: [.iOS(.v18)],
+    dependencies: [.package(path: "$root/apple")],
+    targets: [
+        .binaryTarget(name: "Neighbor", path: "Neighbor.xcframework"),
+        .executableTarget(name: "Consumer", dependencies: [.product(name: "SiloDirect", package: "apple"), "Neighbor"]),
+    ],
+    swiftLanguageModes: [.v5]
+)
+EOF
+# Naming SiloDirectClient makes the executable link the SiloDirect target and, through it, the Go archive; neighbor_answer
+# makes it link Neighbor's.
+cat >"$consumer/Sources/Consumer/main.swift" <<'EOF'
+import Neighbor
+import SiloDirect
+
+print(neighbor_answer(), String(describing: SiloDirectClient.self))
+EOF
+
+cd "$consumer"
+rm -rf "$out/derived"
+xcodebuild build -scheme Consumer -configuration Debug -destination "generic/platform=iOS Simulator" \
+	-derivedDataPath "$out/derived" CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=NO -quiet
+binary=$out/derived/Build/Products/Debug-iphonesimulator/Consumer
+[[ -f $binary ]] || {
+	echo "FAIL check-apple-consumer: $binary was not built" >&2
+	exit 1
+}
+echo "ok check-apple-consumer: SiloDirect links beside a second static XCFramework (iOS simulator)"
