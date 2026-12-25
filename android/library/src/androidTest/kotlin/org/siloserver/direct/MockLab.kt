@@ -27,8 +27,11 @@ internal class MockLab {
     val coordPort = port + 10
     val signalPort = port + 11
 
-    /** What the mock saw: who registered, who opened the signaling socket, and the TLS handshakes each listener saw refused. */
-    class Seen(val registered: Set<String>, val signaled: Set<String>, val refused: Map<String, Int>)
+    /**
+     * What the mock saw: who registered, who opened the signaling socket, the TLS handshakes each listener saw refused, and
+     * the speed check requests that carried an enrollment ticket.
+     */
+    class Seen(val registered: Set<String>, val signaled: Set<String>, val refused: Map<String, Int>, val speedChecks: Int)
 
     private fun request(method: String, path: String, device: String, body: String? = null): String {
         val connection = URL(base + path).openConnection() as HttpURLConnection
@@ -54,7 +57,7 @@ internal class MockLab {
         val json = JSONObject(request("GET", "/mock/seen", "test"))
         fun strings(a: JSONArray) = (0 until a.length()).map { a.getString(it) }.toSet()
         val refused = json.getJSONObject("refused")
-        return Seen(strings(json.getJSONArray("registered")), strings(json.getJSONArray("signaled")), refused.keys().asSequence().associateWith { refused.getInt(it) })
+        return Seen(strings(json.getJSONArray("registered")), strings(json.getJSONArray("signaled")), refused.keys().asSequence().associateWith { refused.getInt(it) }, json.getInt("speed_checks"))
     }
 
     /** Picks the certificate each lab listener presents: good, wronghost, expired, otherca or userca. */
@@ -64,17 +67,13 @@ internal class MockLab {
 
     fun newDevice(prefix: String) = "$prefix-" + UUID.randomUUID().toString().take(8)
 
-    /** Slows the progressive media route to [kbps] kilobits per second, below the plan's bitrate; 0 serves at full speed. */
-    fun setMediaKbps(kbps: Int) {
-        request("POST", "/mock/mode", "test", JSONObject().put("media_kbps", kbps.toString()).toString())
-    }
-
     /** The media authorization of the mock's one account. */
     fun authorization() = MediaAuthorization(token)
 
-    /** The server's playback plan for a start with the direct transport. */
-    fun directPlan(device: String): String {
-        val start = JSONObject(request("POST", "/api/v2/playback/start", device, JSONObject().put("item_id", info.getString("item")).put("media_transport", "direct").toString()))
+    /** The server's playback plan for a start with the direct transport; [slow] asks for the item that the mock serves slowly. */
+    fun directPlan(device: String, slow: Boolean = false): String {
+        val item = info.getString("item") + if (slow) "-slow" else ""
+        val start = JSONObject(request("POST", "/api/v2/playback/start", device, JSONObject().put("item_id", item).put("media_transport", "direct").toString()))
         return start.getJSONObject("playback_plan").toString()
     }
 

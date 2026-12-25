@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/quic-go/quic-go/http3"
 	"tailscale.com/net/wsconn"
 	"tailscale.com/types/key"
 
@@ -52,14 +51,13 @@ type host struct {
 	dir    *server.Directory
 	region *signaling.Region
 	eng    *engine.Engine
-	h3     *http3.Server
-	served chan error
+	h3     *peerhttp3.Server
 	cancel context.CancelFunc
 }
 
 func startHost(parent context.Context, cfg hostConfig) (*host, error) {
 	ctx, cancel := context.WithCancel(parent)
-	h := &host{cfg: cfg, secret: make([]byte, 32), cancel: cancel, served: make(chan error, 1)}
+	h := &host{cfg: cfg, secret: make([]byte, 32), cancel: cancel}
 	if _, err := rand.Read(h.secret); err != nil {
 		cancel()
 		return nil, err
@@ -86,6 +84,7 @@ func startHost(parent context.Context, cfg hostConfig) (*host, error) {
 		PrivateKey:    engine.NodePrivateFromBytes(key.NewNode().Raw32()),
 		Port:          cfg.enginePort,
 		StaticNetwork: true,
+		Serve:         &engine.ServeConfig{TLS: cfg.tls, Policy: engine.DefaultAcceptPolicy()},
 		Signaling: &engine.Signaling{Dial: func(c context.Context, _ string) (net.Conn, error) {
 			select {
 			case <-ready:
@@ -111,10 +110,7 @@ func startHost(parent context.Context, cfg hostConfig) (*host, error) {
 // publish tells the coordination service where the host is. The endpoints are the advertised addresses at the engine's port,
 // not the interface addresses the engine sees: a device in an emulator dials this machine as 10.0.2.2.
 func (h *host) publish(ctx context.Context) {
-	port := h.cfg.enginePort
-	if ap, err := netip.ParseAddrPort(h.eng.PacketConn().LocalAddr().String()); err == nil {
-		port = ap.Port()
-	}
+	port := h.eng.LocalPort()
 	var endpoints []netip.AddrPort
 	for _, a := range h.cfg.advertise {
 		endpoints = append(endpoints, netip.AddrPortFrom(a, port))
@@ -171,19 +167,20 @@ func (h *host) logPaths(seen map[protocol.NodeKey]string) {
 	}
 }
 
-// serveMedia starts the host's HTTP/3 server on the engine's packet connection, with the same routes as the HTTPS origin.
-func (h *host) serveMedia(handler http.Handler) {
-	h.h3 = peerhttp3.NewServer(h.eng, h.cfg.tls, peerhttp3.DefaultServerPolicy(), handler)
-	go func() { h.served <- h.h3.Serve(h.eng.PacketConn()) }()
+// serveMedia serves HTTP/3 on the connections the host engine accepts, with the same routes as the HTTPS origin.
+func (h *host) serveMedia(handler http.Handler) error {
+	s, err := peerhttp3.NewServer(h.eng, peerhttp3.H3(), handler)
+	if err != nil {
+		return err
+	}
+	h.h3 = s
+	return nil
 }
 
 func (h *host) close() {
 	h.cancel()
 	if h.h3 != nil {
 		_ = h.h3.Close()
-		if err := <-h.served; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("mockserver: host media server: %v", err)
-		}
 	}
 	_ = h.eng.Close()
 	_ = h.region.Close()
@@ -198,7 +195,7 @@ func (h *host) nodeKey() (string, error) {
 // enroll authorizes a device's node key for the account and returns the ticket that authenticates it to coordination.
 func (h *host) enroll(ctx context.Context, device string, nodeKey protocol.NodeKey, expires time.Time) (string, error) {
 	ref := server.DeviceRef{Account: "account", Device: server.DeviceID(device)}
-	if _, err := h.srv.Enroll(ctx, ref, nodeKey, nil, expires); err != nil {
+	if _, err := h.srv.Enroll(ctx, ref, nodeKey, nil, nil, expires); err != nil {
 		return "", err
 	}
 	return sign(h.secret, server.Principal{Ref: ref, NodeKey: nodeKey, Expires: expires}), nil

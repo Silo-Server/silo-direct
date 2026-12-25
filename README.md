@@ -4,9 +4,11 @@ Silo Direct carries Silo media over a Direct connection from a phone, tablet or 
 
 ## Integrate It
 
-Start with the [client contract, version 1](contract/v1.md). It lists what an app does, in order, from declaring the platform floors to signing out. Every JSON shape it names is defined in [contract/v1.schema.json](contract/v1.schema.json).
+Start with the [client contract, version 2](contract/v2.md). It lists what an app does, in order, from declaring the platform floors to signing out. Every JSON shape it names is defined in [contract/v2.schema.json](contract/v2.schema.json).
 
 Silo's [Direct Connections API](https://github.com/Silo-Server/silo-server/blob/main/docs/direct-connections-api.md) is the wire contract the bundle meets. The contract adds the app-side rules on top of it.
+
+On an unmetered network, an automatic Direct stream that runs below what its video needs makes the bundle check the regular path, and it asks the app to move there when that path is fast enough. The server has to offer a speed test. Apps have no switch for this.
 
 ## Example Apps
 

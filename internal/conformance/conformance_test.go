@@ -477,8 +477,6 @@ type fakeFacade struct {
 	pending        bool
 	extra          []string // actions the test adds, as JSON
 	tickets        []string
-	readings       []string
-	sampleFailed   []string // the sample IDs the driver said it could not take
 	opened         []string // the plans the facade was asked to stage
 	events         []string // "stage:<handle>", "activate:<handle>" and "discard:<handle>", in call order
 	authorizations []string // the media authorization of each StagePlan
@@ -486,6 +484,7 @@ type fakeFacade struct {
 	cancelled      []int64  // the call IDs the driver cancelled
 	seq            int
 	advice         string        // the answer to MediaTransport; regular when empty
+	http11         bool          // each plan asks for HTTP/1.1 on regular reads
 	adviceWait     chan struct{} // MediaTransport waits for a Cancel, when set, and answers cancelled
 	closed         atomic.Bool
 	key            []byte
@@ -496,8 +495,9 @@ type fakeFacade struct {
 	gwSeen    []http.Header // the headers each request reached the gateway with
 }
 
-func (f *fakeFacade) SetCapability(string) error { return nil }
-func (f *fakeFacade) SetConnectionPath(string)   {}
+func (f *fakeFacade) SetCapability(string) error     { return nil }
+func (f *fakeFacade) RefreshCapability(string) error { return nil }
+func (f *fakeFacade) SetConnectionPath(string)       {}
 func (f *fakeFacade) SetTicket(id, ticket string, _ int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -575,7 +575,7 @@ func (f *fakeFacade) StagePlan(callID int64, plan, authorization string) (string
 	f.seq++
 	handle := strconv.Itoa(f.seq) + ":" + p["plan_id"].(string)
 	f.events = append(f.events, "stage:"+handle)
-	b, _ := json.Marshal(map[string]any{"plan": p, "executor": f.executor, "require_http11": false, "handle": handle})
+	b, _ := json.Marshal(map[string]any{"plan": p, "executor": f.executor, "require_http11": f.http11, "handle": handle})
 	return string(b), nil
 }
 
@@ -596,18 +596,6 @@ func (f *fakeFacade) ClosePlan(handle string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closedPlans = append(f.closedPlans, handle)
-}
-func (f *fakeFacade) RecordReading(r string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.readings = append(f.readings, r)
-	return nil
-}
-func (f *fakeFacade) SampleFailed(sampleID string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.sampleFailed = append(f.sampleFailed, sampleID)
-	return nil
 }
 func (f *fakeFacade) Status() string {
 	f.mu.Lock()
@@ -796,7 +784,7 @@ func TestPlayStopDirectOnlyEndsTheRunIncomplete(t *testing.T) {
 	}
 }
 
-// Contract v1: on stop_direct_only the app stops playback and closes the plan. The run ends at once, long before its script's stop, and the stop is its error.
+// Contract v2: on stop_direct_only the app stops playback and closes the plan. The run ends at once, long before its script's stop, and the stop is its error.
 func TestPlayStopDirectOnlyTearsThePlayDownAtOnce(t *testing.T) {
 	m := newMock(t)
 	f := &fakeFacade{executor: "app", pending: true}
@@ -878,48 +866,6 @@ func waitFor(cond func() bool) bool {
 		}
 	}
 	return false
-}
-
-func TestPlayRegularSampleActionRecordsAReading(t *testing.T) {
-	m := newMock(t)
-	f := &fakeFacade{executor: "app", pending: true}
-	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f)
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		f.addAction(`{"id":"a4","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
-	}()
-	rec := RunPlay(context.Background(), cfg)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !rec.Complete || len(f.readings) != 1 {
-		t.Fatalf("complete %v readings %v", rec.Complete, f.readings)
-	}
-	var r struct {
-		Class    string `json:"class"`
-		Source   string `json:"source"`
-		SampleID string `json:"sample_id"`
-		Bytes    int64  `json:"bytes"`
-	}
-	if err := json.Unmarshal([]byte(f.readings[0]), &r); err != nil || r.Class != "regular" || r.Source != "sample" || r.SampleID != "s1" || r.Bytes != 65536 {
-		t.Errorf("the reading is %s (%v)", f.readings[0], err)
-	}
-	// The sample action puts its bytes in bytes_sample. The play here runs on a regular plan, so bytes_regular holds its playback and is not asserted;
-	// TestRecorderCountsSampleBytesApartFromRegularPlayback holds the two counters apart.
-	if rec.BytesSample != 65536 {
-		t.Errorf("bytes_sample %d, want 65536", rec.BytesSample)
-	}
-}
-
-// A regular sample's bytes are the comparison's: the verdict's media_only_over_direct reads bytes_regular as the playback's, and contract v1 has a
-// compliant app take the sample.
-func TestRecorderCountsSampleBytesApartFromRegularPlayback(t *testing.T) {
-	r := newRecorder(time.Now())
-	r.bytes(false, 1000)
-	r.sampleBytes(65536)
-	rec := r.snapshot()
-	if rec.BytesRegular != 1000 || rec.BytesSample != 65536 {
-		t.Errorf("bytes_regular %d bytes_sample %d, want 1000 and 65536", rec.BytesRegular, rec.BytesSample)
-	}
 }
 
 // The record's t0 is the wall-clock instant its at_ms count from, so a reader can put it on another clock.
@@ -1117,51 +1063,18 @@ func TestPlayGatewayReadFailureHoldsNoToken(t *testing.T) {
 	noSecrets(t, b.String())
 }
 
-func TestSampleHonorsRequireHTTP11AndTheClientsKeepTheirOwnTLSConfig(t *testing.T) {
+func TestPlayHonorsRequireHTTP11AndTheClientsKeepTheirOwnTLSConfig(t *testing.T) {
 	m := newMockTLS(t)
-	f := &fakeFacade{executor: "app", pending: true}
-	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.7}, {Op: "stop", AtS: 0.7}}, t.TempDir(), f)
-	go func() {
-		time.Sleep(250 * time.Millisecond)
-		f.addAction(`{"id":"a4","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":true}`)
-		f.addAction(`{"id":"a5","type":"regular_sample","generation":3,"sample_id":"s2","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
-	}()
-	RunPlay(context.Background(), cfg)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.readings) != 2 {
-		t.Fatalf("readings = %v, want one per sample", f.readings)
-	}
-	want := map[string]string{"s1": "h1", "s2": "h2"}
-	for _, raw := range f.readings {
-		var r struct {
-			SampleID string `json:"sample_id"`
-			Protocol string `json:"protocol"`
+	// The API calls run over HTTP/2 in both runs, so the HTTP/1.1 client shares a run with it.
+	for _, c := range []struct {
+		http11 bool
+		want   string
+	}{{true, "HTTP/1.1"}, {false, "HTTP/2.0"}} {
+		f := &fakeFacade{executor: "app", pending: true, http11: c.http11}
+		rec := RunPlay(context.Background(), m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f))
+		if !rec.Complete || !slices.Equal(rec.RegularProtocols, []string{c.want}) {
+			t.Errorf("require_http11 %v: complete %v (%s), media read over %v, want %s", c.http11, rec.Complete, rec.Error, rec.RegularProtocols, c.want)
 		}
-		if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Protocol != want[r.SampleID] {
-			t.Errorf("sample %s read over %q, want %q (%v)", r.SampleID, r.Protocol, want[r.SampleID], err)
-		}
-	}
-}
-
-func TestSampleOfAnErrorStatusIsNoReading(t *testing.T) {
-	m := newMock(t)
-	f := &fakeFacade{executor: "app", pending: true}
-	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.8}, {Op: "stop", AtS: 0.8}}, t.TempDir(), f)
-	go func() {
-		time.Sleep(250 * time.Millisecond)
-		m.set(func() { m.fail500 = true })
-		f.addAction(`{"id":"a4","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
-	}()
-	RunPlay(context.Background(), cfg)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.readings) != 0 {
-		t.Errorf("an HTTP 500 sample gave readings %v, want none", f.readings)
-	}
-	// With no reading to give, the driver retires the action: left alone, it stays pending in the core.
-	if !slices.Equal(f.sampleFailed, []string{"s1"}) {
-		t.Errorf("an HTTP 500 sample reported failed samples %v, want [s1]", f.sampleFailed)
 	}
 }
 
@@ -1359,15 +1272,6 @@ func TestTheRecordKeepsItsShape(t *testing.T) {
 	m := newMock(t)
 	f := &fakeFacade{executor: "app", pending: true}
 	cfg := m.playConfig(t, []Op{{Op: "play", AtS: 0}, {Op: "wait", AtS: 0.5}, {Op: "stop", AtS: 0.5}}, t.TempDir(), f)
-	go func() {
-		// The sample comes once the play's plan is live.
-		waitFor(func() bool {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			return slices.ContainsFunc(f.events, func(e string) bool { return strings.HasPrefix(e, "activate:") })
-		})
-		f.addAction(`{"id":"a2","type":"regular_sample","generation":2,"sample_id":"s1","plan_id":"plan:regular0001","max_bytes":65536,"max_ms":3000,"require_http11":false}`)
-	}()
 	rec := RunPlay(context.Background(), cfg)
 	var b strings.Builder
 	if err := Print(&b, rec); err != nil {
@@ -1382,7 +1286,7 @@ func TestTheRecordKeepsItsShape(t *testing.T) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	want := []string{"actions", "advice_at_post", "bytes_direct", "bytes_regular", "bytes_sample", "complete", "error", "plans", "regular_protocols", "resources",
+	want := []string{"actions", "advice_at_post", "bytes_direct", "bytes_regular", "complete", "error", "plans", "regular_protocols", "resources",
 		"seek_s", "stall_total_s", "stalls", "startup_s", "status_final", "t0_unix_ns"}
 	if !slices.Equal(keys, want) {
 		t.Errorf("the record's keys are %v, want %v", keys, want)
@@ -1390,13 +1294,13 @@ func TestTheRecordKeepsItsShape(t *testing.T) {
 	var plans, actions []map[string]any
 	_ = json.Unmarshal(doc["plans"], &plans)
 	_ = json.Unmarshal(doc["actions"], &actions)
-	var sample map[string]any
+	var enroll map[string]any
 	for _, a := range actions {
-		if a["type"] == "regular_sample" {
-			sample = a
+		if a["type"] == "enroll" {
+			enroll = a
 		}
 	}
-	if len(plans) != 1 || plans[0]["media_transport"] != "regular" || sample == nil || sample["at_ms"] == nil || sample["reason"] == nil {
+	if len(plans) != 1 || plans[0]["media_transport"] != "regular" || enroll == nil || enroll["at_ms"] == nil || enroll["reason"] == nil {
 		t.Errorf("plans %v, actions %v: want the keys the verdict reads", plans, actions)
 	}
 }

@@ -6,8 +6,9 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 //   -PsilodirectRepo=DIR      the Maven folder that holds org.siloserver:direct-android (scripts/build-aar.sh writes it)
 //   -PsilodirectVersion=V     the bundle's version
 //   -PexampleBaseUrl=URL      the server (a real app gets this from its sign-in)
-//   -PexampleToken=TOKEN      the bearer token
-//   -PexampleItem=ID          the item to play
+//   -PexampleToken=TOKEN      the bearer token of a signed-in session (Silo refuses to enroll an API key)
+//   -PexampleProfile=ID       the household profile that watches (GET /api/v2/profiles lists them)
+//   -PexampleItem=ID          the item to play: one with an H.264 and AAC MP4 file, which this player claims to play
 
 plugins {
     id("com.android.application")
@@ -29,6 +30,7 @@ android {
         versionName = "1"
         buildConfigField("String", "EXAMPLE_BASE_URL", "\"${property("exampleBaseUrl")}\"")
         buildConfigField("String", "EXAMPLE_TOKEN", "\"${property("exampleToken")}\"")
+        buildConfigField("String", "EXAMPLE_PROFILE", "\"${property("exampleProfile")}\"")
         buildConfigField("String", "EXAMPLE_ITEM", "\"${property("exampleItem")}\"")
     }
 

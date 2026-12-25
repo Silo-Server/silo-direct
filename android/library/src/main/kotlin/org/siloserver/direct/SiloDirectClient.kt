@@ -32,8 +32,9 @@ import silodirect.Silodirect
  * One server and one account's direct-media client.
  *
  * The app keeps its own sign-in, HTTP stack and player. This client tells it when to enroll, which media transport
- * to ask for, and carries a direct plan's media through a loopback gateway. Its only credential is the [MediaAuthorization]
- * that the app gives [openPlan] and [openProbe]; the app's API session never enters it.
+ * to ask for, and carries a direct plan's media through a loopback gateway. The app gives it two credentials: the enrollment
+ * ticket ([setTicket]), for coordination and regular-path speed checks, and the [MediaAuthorization] of [openPlan] and
+ * [openProbe]. The app's API session never enters it.
  * [storageKey] is an opaque name for one server and one account (1 to 1024 bytes of UTF-8, no secrets): build it from the
  * server's `server_id` and the account's ID with an encoding that cannot be read two ways, so every verified address of one
  * server shares it. The device's node key is stored under it, so the same name always finds the same key, and the key
@@ -80,6 +81,9 @@ class SiloDirectClient private constructor(
     /** Takes the capability document, as fetched. Calls that cannot use Direct leave every advice regular. */
     suspend fun setCapability(document: String) = withContext(Dispatchers.IO) { call { ensureOpen(); go.setCapability(document) } }
 
+    /** Takes a capability document fetched again for the same sign-in. A device-limit refusal holds while the document names the same Direct server details. */
+    suspend fun refreshCapability(document: String) = withContext(Dispatchers.IO) { call { ensureOpen(); go.refreshCapability(document) } }
+
     /** Sets the device's connection path. Call it with the setting's value at start and when it changes. */
     fun setConnectionPath(path: ConnectionPath) = go.setConnectionPath(path.wire)
 
@@ -104,16 +108,33 @@ class SiloDirectClient private constructor(
     /** Reports what the user is about to do, so the engine is ready when the play starts. */
     fun noteIntent(intent: Intent) = go.noteIntent(intent.wire)
 
+    /** Ends a device-limit refusal, so this start enrolls again. Call it on a start or speed test the user asked for, never from autoplay or a timer. It leaves a session-expired refusal in place. */
+    fun retryEnrollment() = go.retryEnrollment()
+
+    /** Keeps the engine running while the app is in the foreground and this client's account is in use. Turn it off when the app leaves the foreground: Android does not tell the bundle. */
+    fun setKeepWarm(on: Boolean) = go.setKeepWarm(on)
+
     /**
-     * The `media_transport` for the next playback start, and whether to send a start at all. On a direct-only device it waits
-     * up to the readiness budget for enrollment and a path; cancelling the caller ends the wait. Throws [ErrorCode.CLOSED]
-     * after [close].
+     * The `media_transport` for the next playback start, and whether to send a start at all. On a direct-only device it waits a
+     * time the bundle sets for enrollment and a path; on an automatic device it answers at once, and [awaitPath] is the wait.
+     * Cancelling the caller ends the wait. Throws [ErrorCode.CLOSED] after [close].
      */
     suspend fun mediaTransport(): TransportAdvice {
         ensureOpen()
         val callId = nextCallId()
         val advice = cancellable(callId) { go.mediaTransport(callId) }
         return parseTransportAdvice(advice)
+    }
+
+    /**
+     * Waits on an automatic device for the bundle's search for a direct path, and counts as a play intent. Returns once a start
+     * can be encoded; read [mediaTransport] after it. Returns at once on a direct-only device. Cancelling the caller ends the wait.
+     * Throws [ErrorCode.CLOSED] after [close].
+     */
+    suspend fun awaitPath() {
+        ensureOpen()
+        val callId = nextCallId()
+        cancellable(callId) { go.awaitPath(callId) }
     }
 
     /**
@@ -219,18 +240,6 @@ class SiloDirectClient private constructor(
         }
     }
 
-    /**
-     * Says the app could not take the regular sample that an [Action.RegularSample] asked for, or cancelled it. The action is
-     * retired, the route is not sampled again and no reading is written. Throws [ErrorCode.STALE] when the sample is gone.
-     */
-    fun sampleFailed(sampleId: String) = call { ensureOpen(); go.sampleFailed(sampleId) }
-
-    /** Records a finished speed reading. */
-    fun recordReading(reading: Reading) = call { ensureOpen(); go.recordReading(reading.toJson()) }
-
-    /** The direct and regular readings side by side. */
-    fun speedComparison(): Comparison = call { ensureOpen(); parseComparison(go.speedComparison()) }
-
     /** The current status, with every action that waits for the app. */
     fun status(): Status {
         ensureOpen()
@@ -239,8 +248,8 @@ class SiloDirectClient private constructor(
 
     /**
      * Ends the client. The node key stays stored. Closing twice does nothing. After it, every call that answers, opens or waits
-     * throws [ErrorCode.CLOSED] (a wait that is in progress ends with it); [setConnectionPath], [setLocalRoute], [noteIntent] and
-     * [closePlan] do nothing; and [statuses] delivers the status that [close] read and then ends. A cancelled caller does not
+     * throws [ErrorCode.CLOSED] (a wait that is in progress ends with it); [setConnectionPath], [setLocalRoute], [noteIntent],
+     * [retryEnrollment], [setKeepWarm] and [closePlan] do nothing; and [statuses] delivers the status that [close] read and then ends. A cancelled caller does not
      * stop the close.
      */
     suspend fun close() = withContext(Dispatchers.IO + NonCancellable) { closeNow() }

@@ -3,18 +3,25 @@ import Foundation
 import SiloDirect
 
 /// What the example needs to reach a server. In a real app these come from the sign-in; here the build writes them into
-/// Info.plist (ExampleBaseURL, ExampleToken, ExampleItem), so there is no login, browse or settings screen.
+/// Info.plist (ExampleBaseURL, ExampleToken, ExampleProfile, ExampleItem and, for a second play as HLS, ExampleHLSItem), so
+/// there is no login, browse or settings screen.
 struct ExampleConfig {
     let baseURL: URL
+    /// The bearer token of a signed-in session: Silo refuses to enroll an API key.
     let token: String
+    /// The household profile that watches (GET /api/v2/profiles lists them).
+    let profileID: String
+    /// An item with an H.264 and AAC MP4 file, which this player claims to play as it is.
     let itemID: String
+    /// An item the server has to repackage for this player, such as an H.264 and AAC MKV: its plan is HLS. Optional.
+    let hlsItemID: String?
 
     static func fromBundle() -> ExampleConfig? {
         func value(_ key: String) -> String? { Bundle.main.object(forInfoDictionaryKey: key) as? String }
-        guard let base = value("ExampleBaseURL").flatMap(URL.init(string:)), let token = value("ExampleToken"), let item = value("ExampleItem") else {
-            return nil
-        }
-        return ExampleConfig(baseURL: base, token: token, itemID: item)
+        guard let base = value("ExampleBaseURL").flatMap(URL.init(string:)), let token = value("ExampleToken"),
+              let profile = value("ExampleProfile"), let item = value("ExampleItem")
+        else { return nil }
+        return ExampleConfig(baseURL: base, token: token, profileID: profile, itemID: item, hlsItemID: value("ExampleHLSItem"))
     }
 }
 
@@ -22,7 +29,7 @@ struct ExampleConfig {
 struct ExampleResult: Codable {
     var transport = ""
     var executor = ""
-    /// Whether the stream URL is a loopback gateway URL. The URL holds a token (contract v1: never log a gateway URL).
+    /// Whether the stream URL is a loopback gateway URL. The URL holds a token (contract v2: never log a gateway URL).
     var streamIsLoopback = false
     var streamProtocol = ""
     var playedSeconds = 0.0
@@ -36,7 +43,7 @@ struct ExampleResult: Codable {
     var error = ""
 }
 
-/// The integration example: it walks contract v1 in order against a Silo server, and plays the result with AVPlayer.
+/// The integration example: it walks contract v2 in order against a Silo server, and plays the result with AVPlayer.
 ///
 /// The numbered steps are the order the contract tells an app to follow. The app keeps its own sign-in, HTTP stack and
 /// player; the bundle sees only the capability document, the enrollment answers and the playback plan.
@@ -62,11 +69,13 @@ final class Integration {
 
     private func walk() async throws {
         // 1. Create one client per server and account. The storage key names both and holds no secret: the node key is
-        //    stored under it, so the same name finds the same key on the next launch.
-        let client = try await SiloDirectClient(baseURL: config.baseURL, deviceID: "example-device", storageKey: "\(config.baseURL.absoluteString)|example-account")
+        //    stored under it, so the same name finds the same key on the next launch. It is made of the server's ID and the
+        //    account's ID, never of an address: every address of one server gives one key, and two accounts give two.
+        let key = try await storageKey()
+        let client = try await SiloDirectClient(baseURL: config.baseURL, deviceID: "example-device", storageKey: key)
         do {
             try await playOnce(client)
-            try await playHLS(client)
+            if let hlsItemID = config.hlsItemID { try await playHLS(client, hlsItemID) }
         } catch {
             await client.close()
             throw error
@@ -83,17 +92,26 @@ final class Integration {
         await client.setConnectionPath(.automatic)
 
         // 3. Say what the user is about to do. In an app this is the detail screen (`detail`) and the Play tap (`play`);
-        //    the engine starts now, so it is ready when the start request goes out.
+        //    the engine starts now, so it is ready when the start request goes out. The user asked for this start, so call
+        //    `retryEnrollment` before `awaitPath` (on a direct-only device, before `mediaTransport`): it ends a device-limit or
+        //    capability-unavailable refusal and resets the enrollment back-off's doubling, so this start enrolls again, as the
+        //    user may have freed a device slot. Never call it from autoplay, a timer or a status change.
+        await client.retryEnrollment()
         await client.noteIntent(.play)
 
         // 4. Act on the actions the client lists until none waits. The first one is `enroll`: call the server's enrollment
-        //    with the node key and connection path the action carries, then answer it.
+        //    with the node key and connection path the action carries, then answer it. This comes before the wait of step 5:
+        //    the search for a direct path needs the ticket, and `awaitPath` answers no action.
         try await actOnActions(client)
 
-        // 5. Ask for the media transport at the moment of the start request. An automatic device gets its answer at once
-        //    and never waits, so the example gives the engine a few seconds to find the direct path first, as the time
-        //    between a detail screen and a Play tap does in an app.
-        await waitForDirectAdvice(client, seconds: 20)
+        // What the start names, read with the app's own calls: the server's installation and the title's file. Read them
+        // here, so that nothing sits between `mediaTransport` and the start.
+        let body = try await startFields(config.itemID)
+
+        // 5. Call `awaitPath`, then `mediaTransport` as the start request is encoded. On an automatic device `awaitPath` waits
+        //    for the bundle's search for a direct path, up to 8 s from when the search began, and `mediaTransport` answers at
+        //    once.
+        try await client.awaitPath()
         let advice = try await client.mediaTransport()
         // A direct-only device that found no path must not start: a real app tells the user and offers the switch to Automatic.
         guard !advice.stop else { throw ServerProblem(code: "direct_only_stop") }
@@ -101,7 +119,7 @@ final class Integration {
         result.transport = transport.rawValue
 
         // 6. Start playback with that transport and open the plan the server answers with.
-        let start = try await post("/api/v2/playback/start", ["item_id": config.itemID, "media_transport": transport.rawValue])
+        let start = try await startPlayback(body, transport)
         let plan = try planObject(from: start)
         let route = try await client.openPlan(plan, authorization: MediaAuthorization(bearer: config.token))
         result.executor = route.executor.rawValue
@@ -130,15 +148,19 @@ final class Integration {
 
     /// One native-HLS plan, the second kind of plan a gateway carries: the same walk (start, open, play, close), with the
     /// plan's master playlist as the stream. Its playlists and segments need the app's headers like any other media request.
-    private func playHLS(_ client: SiloDirectClient) async throws {
-        // A second play is a new intent: the engine parked when the first plan closed, so it needs the intent and a moment to find
-        // the direct path again, as the first play did. Asking at once gets the regular transport.
+    private func playHLS(_ client: SiloDirectClient, _ itemID: String) async throws {
+        // A second play is a new start the user asked for, with the calls of the first in the same order: `retryEnrollment`, the
+        // intent, the actions it raises, then the wait. The engine parked when the first plan closed, so it searches for the
+        // direct path again.
+        await client.retryEnrollment()
         await client.noteIntent(.play)
-        await waitForDirectAdvice(client, seconds: 20)
+        try await actOnActions(client)
+        let body = try await startFields(itemID)
+        try await client.awaitPath()
         let advice = try await client.mediaTransport()
         guard !advice.stop else { throw ServerProblem(code: "direct_only_stop") }
         let transport = advice.mediaTransport
-        let start = try await post("/api/v2/playback/start", ["item_id": config.itemID + "-hls", "media_transport": transport.rawValue])
+        let start = try await startPlayback(body, transport)
         let plan = try planObject(from: start)
         let route = try await client.openPlan(plan, authorization: MediaAuthorization(bearer: config.token))
         result.hlsExecutor = route.executor.rawValue
@@ -148,6 +170,75 @@ final class Integration {
         result.hlsPlayedSeconds = try await waitUntilPlaying(hls)
         hls.pause()
         await client.closePlan(route)
+    }
+
+    /// What a playback start says besides the transport: the server's installation, the profile, the title's file and what
+    /// this player can play.
+    private func startFields(_ itemID: String) async throws -> [String: Any] {
+        let playback = try JSONSerialization.jsonObject(with: try await get("/api/v2/playback/capabilities")) as? [String: Any]
+        let watch = try JSONSerialization.jsonObject(with: try await get("/api/v2/watch/\(itemID)")) as? [String: Any]
+        guard let installationID = playback?["installation_id"] as? String,
+              let fileID = (watch?["versions"] as? [[String: Any]])?.first?["file_id"] as? String,
+              var body = try JSONSerialization.jsonObject(with: Data(Self.playerFields.utf8)) as? [String: Any]
+        else { throw ServerProblem(code: "nothing_to_play") }
+        body["installation_id"] = installationID
+        body["profile_id"] = config.profileID
+        body["file_id"] = fileID
+        body["playback_attempt_id"] = UUID().uuidString // New for each start; a retry of one start repeats it.
+        return body
+    }
+
+    /// Posts the start. Every start lists that the app authorizes media by header; a regular start also lists that it takes
+    /// the proxy origins a plan names.
+    private func startPlayback(_ fields: [String: Any], _ transport: MediaTransport) async throws -> Data {
+        var features = ["header_authenticated_media_v1"]
+        if transport == .regular { features.append("authorized_media_origins_v1") }
+        var body = fields
+        body["media_transport"] = transport.rawValue
+        body["client_features"] = features
+        return try await post("/api/v2/playback/start", body)
+    }
+
+    /// What every start of this player says, whatever the title: the protocol and what the player can play, the file as it
+    /// is or as HLS. Silo requires all of it and refuses a field it does not know. A real app fills the two capability
+    /// blocks from its decoders.
+    private static let playerFields = """
+        {
+            "protocol_version": 3, "quality_preference": "auto", "subtitle_fidelity_preference": "compatible",
+            "client_capabilities": {
+                "video_evidence": "declared", "audio_evidence": "declared", "codecs_video": ["h264"],
+                "codecs_video_hardware": [], "codecs_audio": ["aac"], "containers": ["mp4"], "hdr": false
+            },
+            "client_playback_context": {
+                "protocol_version": 3, "form_factor": "phone", "app_version": "1", "device": {"platform": "ios"}, "output": {},
+                "deliveries": {
+                    "original_http": {
+                        "enabled": true, "supported_on_device": true, "containers": ["mp4"], "video_codecs": ["h264"],
+                        "audio_decode_codecs": ["aac"], "audio_passthrough_codecs": [], "features": [], "validated_claims": [],
+                        "transformations": [], "auth_header_refresh": false,
+                        "subtitles": {"embedded_text": false, "sidecar_text": false, "ass_styling": false,
+                            "embedded_bitmap": false, "sidecar_bitmap": false, "font_attachments": false}
+                    },
+                    "hls": {
+                        "enabled": true, "supported_on_device": true, "containers": [], "video_codecs": ["h264"],
+                        "audio_decode_codecs": ["aac"], "audio_passthrough_codecs": [], "features": [], "validated_claims": [],
+                        "transformations": [], "auth_header_refresh": false,
+                        "subtitles": {"embedded_text": false, "sidecar_text": false, "ass_styling": false,
+                            "embedded_bitmap": false, "sidecar_bitmap": false, "font_attachments": false}
+                    }
+                }
+            }
+        }
+        """
+
+    /// Each ID follows its own length in bytes, so no two pairs of IDs give one key.
+    private func storageKey() async throws -> String {
+        let server = try JSONSerialization.jsonObject(with: try await get("/api/v2/system/identity")) as? [String: Any]
+        let account = try JSONSerialization.jsonObject(with: try await get("/api/v2/account/me")) as? [String: Any]
+        guard let serverID = server?["server_id"] as? String, let accountID = account?["id"] as? String else {
+            throw ServerProblem(code: "no_identity")
+        }
+        return "silo-direct-v1:" + [serverID, accountID].map { "\($0.utf8.count):\($0)" }.joined()
     }
 
     // MARK: Actions
@@ -167,20 +258,13 @@ final class Integration {
                     return
                 }
             case .refreshCapability:
-                try await client.setCapability(String(decoding: try await get("/api/v2/capabilities/direct-connections"), as: UTF8.self))
-            case .replan, .stopDirectOnly, .regularSample, .reopenPlans, .unknown:
-                // A real app replans, stops, samples or reopens here. The example plays one short stream and has no
+                try await client.refreshCapability(String(decoding: try await get("/api/v2/capabilities/direct-connections"), as: UTF8.self))
+            case .replan, .stopDirectOnly, .reopenPlans, .unknown:
+                // A real app replans, stops or reopens here. The example plays one short stream and has no
                 // network change to react to, so it records the action and leaves it.
                 result.actionsSeen.append("\(action)")
                 return
             }
-        }
-    }
-
-    private func waitForDirectAdvice(_ client: SiloDirectClient, seconds: Int) async {
-        for _ in 0..<(seconds * 5) {
-            if let status = try? await client.status(), status.advice == .direct { return }
-            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -200,6 +284,9 @@ final class Integration {
         request.httpMethod = method
         request.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         request.setValue("example-device", forHTTPHeaderField: "X-Silo-Device-Id")
+        // The household profile that is watching. Silo refuses capability, enrollment and playback calls without it. A profile
+        // with a PIN also needs the X-Profile-Token that checking the PIN returns, which this example does not send.
+        request.setValue(config.profileID, forHTTPHeaderField: "X-Profile-Id")
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -222,8 +309,11 @@ final class Integration {
 
     private func enroll(nodeKey: String, connectionPath: String) async throws -> Ticket {
         let data = try await post("/api/v2/direct-connections/enrollment", ["node_key": nodeKey, "connection_path": connectionPath])
+        // Silo writes `expires_at` in RFC 3339 with milliseconds, and ISO8601DateFormatter reads one form only, with a fraction
+        // or without. Dropping the fraction reads both, and ends the ticket less than a second early.
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let ticket = object["ticket"] as? String,
-              let expires = (object["expires_at"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) })
+              let text = object["expires_at"] as? String,
+              let expires = ISO8601DateFormatter().date(from: text.replacingOccurrences(of: #"\.[0-9]+"#, with: "", options: .regularExpression))
         else { throw ServerProblem(code: "enrollment_answer") }
         return Ticket(ticket: ticket, expiresAtUnixMs: Int64(expires.timeIntervalSince1970 * 1000))
     }
@@ -241,8 +331,8 @@ final class Integration {
         guard let object = try JSONSerialization.jsonObject(with: plan) as? [String: Any], let stream = object["stream"] as? [String: Any],
               let text = stream["url"] as? String
         else { throw ServerProblem(code: "no_stream_url") }
-        // A gateway plan's URL is absolute. A regular plan's is relative to the API root, as the server sent it.
-        let resolved = text.hasPrefix("/") ? config.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v2" + text : text
+        // A gateway plan's URL is absolute. A regular plan's is a path under the saved base URL (/api/v2/...) or a proxy's URL.
+        let resolved = text.hasPrefix("/") ? config.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + text : text
         guard let url = URL(string: resolved) else { throw ServerProblem(code: "no_stream_url") }
         return (url, stream["protocol"] as? String ?? "")
     }
@@ -311,7 +401,7 @@ final class Integration {
         }
         let metrics = Metrics()
         let session = URLSession(configuration: .ephemeral, delegate: metrics, delegateQueue: nil)
-        _ = try await session.data(for: request("/api/v2/health"))
+        _ = try await session.data(for: request("/api/v2/system/identity"))
         return metrics.name
     }
 }

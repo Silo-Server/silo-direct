@@ -114,7 +114,8 @@ jobs:
   # Checks the Go module: formatting, vet and the tests under the race detector. Then it builds the C ABI as a linux/amd64
   # c-archive and runs a C caller against it (scripts/check-cabi.sh), and checks that go.mod's replace lines are the pinned
   # shunpike's: a dependency's replace lines do not reach its consumers, so go.mod copies them, and the copy has drifted before.
-  # Last, THIRD_PARTY_NOTICES.txt must list the modules the binaries link now, so a go.mod change brings its notices with it.
+  # Then THIRD_PARTY_NOTICES.txt must list the modules the binaries link now, so a go.mod change brings its notices with it, and
+  # the Swift package's copies of the two notice files must equal the root files.
   go:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -160,6 +161,14 @@ jobs:
           echo "ok: go.mod's replace lines equal the pinned shunpike's"
       - name: Third-party notices equal the module graph
         run: scripts/third-party-notices.sh --check THIRD_PARTY_NOTICES.txt
+      - name: The Swift package's notices equal the root files
+        run: |
+          for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
+            if ! cmp "$notice" "apple/Sources/SiloDirect/Resources/$notice"; then
+              echo "FAIL apple/Sources/SiloDirect/Resources/$notice differs from $notice: copy it again" >&2
+              exit 1
+            fi
+          done
 
   # Reports known vulnerabilities in the Go code silo-direct ships: govulncheck's source analysis of ./silodirect, its
   # dependencies' code included, as it builds for Android and iOS on arm64 with cgo off. It does not scan the release binaries,

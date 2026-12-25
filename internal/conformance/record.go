@@ -67,15 +67,13 @@ type Record struct {
 	Stalls           []Stall         `json:"stalls"`
 	RegularProtocols []string        `json:"regular_protocols"`
 	BytesDirect      int64           `json:"bytes_direct"`
-	BytesRegular     int64           `json:"bytes_regular"` // the regular playback's bytes; regular samples' bytes are BytesSample
+	BytesRegular     int64           `json:"bytes_regular"` // the regular playback's bytes
 	StatusFinal      json.RawMessage `json:"status_final,omitempty"`
 	Resources        []Resource      `json:"resources"`
 
 	// T0UnixNS is the wall-clock instant, in Unix nanoseconds, that every at_ms in the record counts from. A reader that compares the record's
 	// times with another clock's (the scenario's) shifts by the difference of the two starts.
 	T0UnixNS int64 `json:"t0_unix_ns"`
-	// BytesSample is the bytes of the regular samples the run took, apart from BytesRegular: contract v1 tells a compliant app to take that one regular read.
-	BytesSample int64 `json:"bytes_sample"`
 }
 
 // recorder collects a Record from the goroutines of one run and stamps events with
@@ -146,11 +144,6 @@ func (r *recorder) bytes(direct bool, n int64) {
 			c.BytesRegular += n
 		}
 	})
-}
-
-// sampleBytes notes the bytes of one finished regular sample, apart from the playback's.
-func (r *recorder) sampleBytes(n int64) {
-	r.with(func(c *Record) { c.BytesSample += n })
 }
 
 func (r *recorder) resource(kind, transport string, status int, n int64) {

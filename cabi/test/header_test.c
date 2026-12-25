@@ -94,6 +94,7 @@ int main(void) {
 	CHECK(bad == 0, "new with a bad URL: wrote a handle");
 	expect_error("new without out", silodirect_new("https://media.example.test", "device-1", NULL, 0, NULL), "invalid_argument");
 	expect_error("set_capability on an unknown handle", silodirect_set_capability(h + 1000, "{}"), "invalid_argument");
+	expect_error("refresh_capability on an unknown handle", silodirect_refresh_capability(h + 1000, "{}"), "invalid_argument");
 
 	/* With no host an automatic device answers at once: regular, with a reason. A cancel that comes first ends the call. */
 	text = NULL;
@@ -110,6 +111,16 @@ int main(void) {
 	expect_error("media_transport after its cancel", silodirect_media_transport(h, 3, &text), "cancelled");
 	expect_error("media_transport without out", silodirect_media_transport(h, 4, NULL), "invalid_argument");
 	expect_error("media_transport with call ID 0", silodirect_media_transport(h, 0, &text), "invalid_argument");
+
+	/* With no host no search can run, so await_path returns at once with no error; a cancel that comes first ends the call. */
+	err = silodirect_await_path(h, 12);
+	CHECK(err == NULL, "await_path: %s", err ? err : "");
+	if (err != NULL) {
+		silodirect_free(err);
+	}
+	silodirect_cancel(h, 13);
+	expect_error("await_path after its cancel", silodirect_await_path(h, 13), "cancelled");
+	expect_error("await_path with call ID 0", silodirect_await_path(h, 0), "invalid_argument");
 
 	/* The plan calls: a plan with no plan_id is invalid, a handle that names no staged plan is not ready, an action that
 	 * is not pending is stale, and the calls with no result leave the client open. */
@@ -128,12 +139,15 @@ int main(void) {
 	silodirect_close_plan(h, "1:plan");
 
 	/* The background claim has no result to check; the call must link and leave the client open. */
-	silodirect_set_background_media(h, true);
-	silodirect_set_background_media(h, false);
-	CHECK(silodirect_node_key(h, got) == 32, "node_key: the client closed after set_background_media");
+	silodirect_set_background_active(h, true);
+	silodirect_set_background_active(h, false);
+	CHECK(silodirect_node_key(h, got) == 32, "node_key: the client closed after set_background_active");
 
-	/* A sample that no action asked for is stale. */
-	expect_error("sample_failed with no sample", silodirect_sample_failed(h, "s1"), "stale");
+	/* The enrollment and keep-warm calls have no result to check; they must link and leave the client open. */
+	silodirect_retry_enrollment(h);
+	silodirect_set_keep_warm(h, true);
+	silodirect_set_keep_warm(h, false);
+	CHECK(silodirect_node_key(h, got) == 32, "node_key: the client closed after retry_enrollment or set_keep_warm");
 
 	/* Close ends the handle once; a second close says closed, and status of a closed handle is NULL. */
 	err = silodirect_close(h);
@@ -143,7 +157,9 @@ int main(void) {
 	}
 	expect_error("second close", silodirect_close(h), "closed");
 	expect_error("set_capability on a closed handle", silodirect_set_capability(h, "{}"), "closed");
+	expect_error("refresh_capability on a closed handle", silodirect_refresh_capability(h, "{}"), "closed");
 	expect_error("media_transport on a closed handle", silodirect_media_transport(h, 5, &text), "closed");
+	expect_error("await_path on a closed handle", silodirect_await_path(h, 14), "closed");
 	CHECK(silodirect_status(h) == NULL, "status: not NULL after close");
 
 	if (failures != 0) {

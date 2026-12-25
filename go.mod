@@ -4,10 +4,10 @@ go 1.27.5
 
 require (
 	github.com/coder/websocket v1.8.15
-	github.com/darthShadow/shunpike v0.2.2
+	github.com/darthShadow/shunpike v0.3.3-0.20261226170853-de1695da956c
 	github.com/quic-go/quic-go v0.66.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
-	tailscale.com v1.106.1
+	tailscale.com v1.106.7
 )
 
 require (
@@ -32,7 +32,7 @@ require (
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55 // indirect
-	github.com/tailscale/wireguard-go v0.0.0-20261121000637-a8c4fbf26d6c // indirect
+	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
@@ -52,9 +52,9 @@ require (
 )
 
 // A dependency's replace lines do not apply to its consumers, so these two copy the pinned shunpike's go.mod.
-replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.66.0-shunpike.2
+replace github.com/quic-go/quic-go => github.com/darthShadow/quic-go v0.0.0-20261225150728-d0b6e09602ee
 
-replace tailscale.com => github.com/darthShadow/tailscale v1.106.1-shunpike.7
+replace tailscale.com => github.com/darthShadow/tailscale v0.0.0-20261226165144-cfed4e35ab90
 
 tool (
 	golang.org/x/mobile/cmd/gobind

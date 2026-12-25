@@ -68,8 +68,9 @@ public struct SiloDirectError: Error, Equatable, CustomStringConvertible, Sendab
 /// One server and one account's direct-media client.
 ///
 /// The app keeps its own sign-in, HTTP stack and player. This client tells it when to enroll, which media transport to ask
-/// for, and carries a direct plan's media through a loopback gateway. Its only credential is the `MediaAuthorization` that the
-/// app gives `openPlan` and `openProbe`; the app's API session never enters it.
+/// for, and carries a direct plan's media through a loopback gateway. The app gives it two credentials: the enrollment ticket
+/// (`setTicket`), for coordination and regular-path speed checks, and the `MediaAuthorization` of `openPlan` and `openProbe`.
+/// The app's API session never enters it.
 /// `storageKey` is an opaque name for one server and one account (1 to 1024 bytes of UTF-8, no secrets): build it from the
 /// server's `server_id` and the account's ID with an encoding that cannot be read two ways, so every verified address of one
 /// server shares it. The device's node key is stored under it, so the same name always finds the same key, and the key
@@ -117,6 +118,10 @@ public actor SiloDirectClient {
     /// Takes the capability document, as fetched. A document that cannot use Direct leaves every advice regular.
     public func setCapability(_ document: String) async throws { try core.setCapability(document) }
 
+    /// Takes a capability document fetched again for the same sign-in. A device-limit refusal holds while the document names
+    /// the same Direct server details.
+    public func refreshCapability(_ document: String) async throws { try core.refreshCapability(document) }
+
     /// Sets the device's connection path. Call it with the setting's value at start and when it changes.
     public func setConnectionPath(_ path: ConnectionPath) { core.setConnectionPath(path.rawValue) }
 
@@ -134,14 +139,34 @@ public actor SiloDirectClient {
     /// Reports what the user is about to do, so the engine is ready when the play starts.
     public func noteIntent(_ intent: Intent) { core.noteIntent(intent.rawValue) }
 
-    /// The `media_transport` for the next playback start, and whether to send a start at all. On a direct-only device it waits
-    /// up to the readiness budget for enrollment and a path; cancelling the task ends the wait and throws
-    /// `CancellationError`. Throws `.closed` after `close()`.
+    /// Ends a device-limit refusal, so this start enrolls again. Call it on a start or speed test the user asked for, never from
+    /// autoplay or a timer. It leaves a session-expired refusal in place.
+    public func retryEnrollment() { core.retryEnrollment() }
+
+    /// Keeps the engine running while the app is in the foreground and this client's account is in use.
+    public func setKeepWarm(_ on: Bool) { core.setKeepWarm(on) }
+
+    /// The `media_transport` for the next playback start, and whether to send a start at all. On a direct-only device it waits a
+    /// time the bundle sets for enrollment and a path; on an automatic device it answers at once, and `awaitPath()` is the wait.
+    /// Cancelling the task ends the wait and throws `CancellationError`. Throws `.closed` after `close()`.
     public nonisolated func mediaTransport() async throws -> TransportAdvice {
         let core = core
         let callID = core.nextCallID()
         return try await withTaskCancellationHandler {
-            try await Task.detached { try Wire.decode(TransportAdvice.self, from: try core.mediaTransport(callID)) }.value
+            try await Core.waiting { try Wire.decode(TransportAdvice.self, from: try core.mediaTransport(callID)) }
+        } onCancel: {
+            core.cancel(callID)
+        }
+    }
+
+    /// Waits on an automatic device for the bundle's search for a direct path, and counts as a play intent. Returns once a start
+    /// can be encoded; read `mediaTransport()` after it. Returns at once on a direct-only device and while the app is in the
+    /// background. Cancelling the task ends the wait and throws `CancellationError`. Throws `.closed` after `close()`.
+    public nonisolated func awaitPath() async throws {
+        let core = core
+        let callID = core.nextCallID()
+        try await withTaskCancellationHandler {
+            try await Core.waiting { try core.awaitPath(callID) }
         } onCancel: {
             core.cancel(callID)
         }
@@ -161,7 +186,7 @@ public actor SiloDirectClient {
         let credentials = try authorization.json()
         let callID = core.nextCallID()
         return try await withTaskCancellationHandler {
-            let staged = try await Task.detached { try core.stagePlan(callID, text, credentials) }.value
+            let staged = try await Core.waiting { try core.stagePlan(callID, text, credentials) }
             // No suspension point from here to the activation: a cancellation either comes before the check or comes too late.
             return try core.commitPlan(staged)
         } onCancel: {
@@ -192,42 +217,43 @@ public actor SiloDirectClient {
         let credentials = try authorization.json()
         let callID = core.nextCallID()
         return try await withTaskCancellationHandler {
-            try await Task.detached { try Wire.probeRoute(from: try core.openProbe(callID, sizeBytes, credentials)) }.value
+            try await Core.waiting { try Wire.probeRoute(from: try core.openProbe(callID, sizeBytes, credentials)) }
         } onCancel: {
             core.cancel(callID)
         }
     }
 
-    /// Says the app could not take the regular sample that a `regularSample` action asked for, or cancelled it. The action is
-    /// retired, the route is not sampled again and no reading is written. Throws `.stale` when the sample is gone.
-    public func sampleFailed(sampleID: String) throws { try core.sampleFailed(sampleID) }
-
-    /// Records a finished speed reading.
-    public func recordReading(_ reading: Reading) throws {
-        guard let data = try? JSONEncoder().encode(reading) else { throw SiloDirectError(code: .invalidArgument) }
-        try core.recordReading(String(decoding: data, as: UTF8.self))
-    }
-
-    /// The direct and regular readings side by side.
-    public func speedComparison() throws -> Comparison { try Wire.decode(Comparison.self, from: try core.speedComparison()) }
-
     /// The current status, with every action that waits for the app.
     public func status() throws -> Status { try core.readStatus() }
 
     /// Ends the client. The node key stays stored. Closing twice does nothing. After it, every call that answers, opens or waits
-    /// throws `.closed` (a wait that is in progress ends with it), the setters and `closePlan` do nothing, and every stream
+    /// throws `.closed` (a wait that is in progress ends with it), the setters, `retryEnrollment()` and `closePlan` do nothing, and every stream
     /// of `statuses()` delivers the status that `close()` read and then ends.
     public func close() async { core.close() }
 
-    /// Says whether this client plays a `gateway` plan's media in the background (audio or Picture in Picture). Call it with
-    /// `true` for as long as that plays and with `false` after; otherwise the bundle closes this client's loopback listener
-    /// when the app leaves the foreground. Each client holds its own claim, and `close()` clears it.
-    public func setBackgroundMedia(_ playing: Bool) { core.setBackgroundMedia(playing) }
+    /// Says whether the app still has work for this client in the background, such as a `gateway` plan's media that plays there
+    /// (audio or Picture in Picture). Call it with `true` for as long as that lasts and with `false` after; otherwise the bundle
+    /// closes this client's loopback listener when the app leaves the foreground. Each client holds its own claim, and `close()`
+    /// clears it.
+    public func setBackgroundActive(_ active: Bool) { core.setBackgroundActive(active) }
 
     /// Tells the engine that the network changed in a way the OS does not announce. Call it after the user grants the
     /// Local Network permission, so a Local path the missing permission blocked is tried again. The state is
     /// process-wide, so the call belongs to no client.
     public static func reportNetworkChange() { PlatformObserver.shared.reportNetworkChange() }
+
+    /// The bundle's `LICENSE`, for your app's licenses screen.
+    public static var licenseURL: URL { noticeURL("LICENSE") }
+
+    /// The bundle's `THIRD_PARTY_NOTICES.txt`, for your app's licenses screen.
+    public static var thirdPartyNoticesURL: URL { noticeURL("THIRD_PARTY_NOTICES.txt") }
+
+    private static func noticeURL(_ name: String) -> URL {
+        guard let url = Bundle.module.url(forResource: name, withExtension: nil) else {
+            preconditionFailure("the SiloDirect resource bundle holds no \(name)")
+        }
+        return url
+    }
 }
 
 /// Everything that touches the C library, behind one lock where state is mutable. The actor only gives the calls an owner.
@@ -288,7 +314,19 @@ final class Core: @unchecked Sendable {
 
     // MARK: Calls
 
+    // A call that waits blocks its thread until the bundle answers. Swift's shared threads are about one per CPU core, and
+    // a blocked one runs no other task, so those calls run on a queue of their own.
+    private static let waits = DispatchQueue(label: "silodirect-calls", attributes: .concurrent)
+
+    /// Runs a call that waits, off Swift's shared threads.
+    static func waiting<T: Sendable>(_ call: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            waits.async { continuation.resume(with: Result { try call() }) }
+        }
+    }
+
     func setCapability(_ document: String) throws { try Core.check(withMutableCString(document) { silodirect_set_capability(handle, $0) }) }
+    func refreshCapability(_ document: String) throws { try Core.check(withMutableCString(document) { silodirect_refresh_capability(handle, $0) }) }
     func setConnectionPath(_ path: String) { withMutableCString(path) { silodirect_set_connection_path(handle, $0) } }
     func setLocalRoute(_ active: Bool) { silodirect_set_local_route(handle, active ? 1 : 0) }
 
@@ -307,6 +345,8 @@ final class Core: @unchecked Sendable {
     }
 
     func noteIntent(_ kind: String) { withMutableCString(kind) { silodirect_note_intent(handle, $0) } }
+    func retryEnrollment() { silodirect_retry_enrollment(handle) }
+    func setKeepWarm(_ on: Bool) { silodirect_set_keep_warm(handle, on) }
 
     /// Names a call that `cancel` can end. Each call gets its own, from 1.
     func nextCallID() -> Int64 {
@@ -316,11 +356,13 @@ final class Core: @unchecked Sendable {
         return lastCallID
     }
 
-    func setBackgroundMedia(_ playing: Bool) { silodirect_set_background_media(handle, playing) }
+    func setBackgroundActive(_ active: Bool) { silodirect_set_background_active(handle, active) }
 
     func mediaTransport(_ callID: Int64) throws -> String {
         try Core.result { out in silodirect_media_transport(handle, callID, &out) }
     }
+
+    func awaitPath(_ callID: Int64) throws { try Core.check(silodirect_await_path(handle, callID)) }
 
     func cancel(_ callID: Int64) { silodirect_cancel(handle, callID) }
 
@@ -364,13 +406,6 @@ final class Core: @unchecked Sendable {
     func openProbe(_ callID: Int64, _ sizeBytes: Int64, _ authorization: String) throws -> String {
         try Core.result { out in withMutableCString(authorization) { silodirect_open_probe(handle, callID, sizeBytes, $0, &out) } }
     }
-    func sampleFailed(_ sampleID: String) throws { try Core.check(withMutableCString(sampleID) { silodirect_sample_failed(handle, $0) }) }
-    func recordReading(_ reading: String) throws { try Core.check(withMutableCString(reading) { silodirect_record_reading(handle, $0) }) }
-    func speedComparison() throws -> String {
-        guard let text = Core.take(silodirect_speed_comparison(handle)) else { throw SiloDirectError(code: .closed) }
-        return text
-    }
-
     /// Reads the status, and withholds every `enroll` action while the node key is not stored. The status is read first and the
     /// key after, so a rotation that lands between the two makes the key newer than the status, never the other way: an enroll
     /// action is shown only when the key it names (or a newer one) is stored. A read does no I/O: it compares the key with the

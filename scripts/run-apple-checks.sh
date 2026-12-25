@@ -88,8 +88,8 @@ if grep -q '^FAIL' "$out/key-checks.txt"; then
 	echo "FAIL run-apple-checks: $(grep -c '^FAIL' "$out/key-checks.txt") of $(wc -l <"$out/key-checks.txt" | tr -d ' ') checks failed" >&2
 	exit 1
 fi
-[[ $(grep -c '^ok' "$out/key-checks.txt") -ge 42 ]] || {
-	echo "FAIL run-apple-checks: fewer than the 42 checks reported" >&2
+[[ $(grep -c '^ok' "$out/key-checks.txt") -ge 40 ]] || {
+	echo "FAIL run-apple-checks: fewer than the 40 checks reported" >&2
 	exit 1
 }
 echo "ok run-apple-checks: every check passed"

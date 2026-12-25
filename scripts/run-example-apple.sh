@@ -9,7 +9,7 @@
 #   1. build and start the mock server (loopback, the host engine advertises 127.0.0.1, which is the simulator's name for the Mac);
 #   2. boot a simulator and install the mock CA as a trusted root (`simctl keychain add-root-cert`);
 #   3. build ExamplePlayer.app from the SwiftPM executable with scripts/sim-app.sh (simulator keychain entitlements, Info.plist
-#      with the server, token and item);
+#      with the server, token, profile and both items);
 #   4. install and launch it, wait for Documents/example-result.json;
 #   5. check the result and the mock's log: the plan was direct and played through the gateway, and media reached the server
 #      over the host engine's HTTP/3 server (via=direct), not the HTTPS origin.
@@ -23,6 +23,7 @@ out=$(cd "$out" && pwd)
 bundle_id=org.siloserver.example
 port=8443
 token=example-token
+profile=example-profile
 item=example-item
 mock_pid=
 udid=
@@ -36,7 +37,7 @@ echo "-- build and start the mock server"
 (cd "$root" && go build -o "$out/mockserver" ./examples/mockserver)
 mkdir -p "$out/mock"
 rm -f "$out/mock/ready.json"
-"$out/mockserver" -out "$out/mock" -port "$port" -engine-port 8444 -advertise 127.0.0.1 -token "$token" -item "$item" >"$out/mock/log.txt" 2>&1 &
+"$out/mockserver" -out "$out/mock" -port "$port" -engine-port 8444 -advertise 127.0.0.1 -token "$token" -profile "$profile" -item "$item" >"$out/mock/log.txt" 2>&1 &
 mock_pid=$!
 for _ in $(seq 1 100); do
 	[[ -f $out/mock/ready.json ]] && break
@@ -61,7 +62,9 @@ udid=$("$root/scripts/pick-simulator.sh" iPhone iOS)
 	"Add :NSLocalNetworkUsageDescription string The example looks for your server on the local network." \
 	"Add :ExampleBaseURL string https://127.0.0.1:$port" \
 	"Add :ExampleToken string $token" \
-	"Add :ExampleItem string $item"
+	"Add :ExampleProfile string $profile" \
+	"Add :ExampleItem string $item" \
+	"Add :ExampleHLSItem string $item-hls"
 app=$(cat "$out/build/app.path")
 
 echo "-- boot a simulator and trust the mock CA"

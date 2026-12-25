@@ -2,18 +2,23 @@
 // server answers them, and runs a real device-core host engine and coordination service behind them, so the bundle on a phone
 // or simulator finds the direct path, enrolls, signals and fetches media through its loopback gateway for real.
 //
-// It is a test fixture: one account, one item, one media file, one bearer token, and a CA made at start that the example
-// trusts. It checks no password and keeps nothing between runs.
+// It is a test fixture: one account, one profile, one item, one media file, one bearer token, and a CA made at start that the
+// example trusts. It checks no password and keeps nothing between runs.
 //
-//	mockserver -out DIR [-port 8443] [-engine-port 8444] [-advertise 10.0.2.2,127.0.0.1] [-token T] [-item ID] [-lab]
+// It refuses a request that lacks what a Silo server requires on the routes the examples use: the token, the profile header,
+// and a whole playback start (api.go). -lab asks for no profile and takes a short start (see viewer and labStart).
+//
+//	mockserver -out DIR [-port 8443] [-engine-port 8444] [-advertise 10.0.2.2,127.0.0.1] [-token T] [-profile ID] [-item ID] [-lab]
 //
 // -out receives ca.pem (the certificate authority the app must trust) and ready.json (what a script needs to configure the
-// app: the port, the TLS pin, the token and the item). The server writes ready.json when it is serving.
+// app: the port, the TLS pin, the token, the profile and the item). The server writes ready.json when it is serving.
 //
 // The item ID plays as a progressive MP4. The ID with "-hls" added plays as native HLS: a master playlist, a media playlist and
-// two MPEG-TS segments, cut from the same media. Both need the bearer token.
+// two MPEG-TS segments, cut from the same media. Both need the bearer token. The ID with "-slow" added plays the MP4 at about
+// 160 kbit/s under a plan that says the video needs 4 Mbit/s.
 //
-// -lab adds the trust lab (lab.go) for the Android trust checks; it also writes otherca.pem and userca.pem to -out.
+// -lab adds the trust lab (lab.go) for the Android checks; it also writes otherca.pem and userca.pem to -out. It names a speed
+// test route in the capability document and counts the speed checks that reach it.
 package main
 
 import (
@@ -46,6 +51,7 @@ func main() {
 	enginePort := flag.Int("engine-port", 8444, "UDP port of the host engine, which the direct path reaches")
 	advertise := flag.String("advertise", "10.0.2.2,127.0.0.1", "comma-separated addresses the host engine tells devices to dial: 10.0.2.2 is the Android emulator's name for this machine, 127.0.0.1 the iOS simulator's")
 	token := flag.String("token", "example-token", "the bearer token the API and the media routes accept")
+	profile := flag.String("profile", "example-profile", "the one household profile, which the X-Profile-Id header names")
 	item := flag.String("item", "example-item", "the one item the server can play")
 	labOn := flag.Bool("lab", false, "serve the trust lab: two extra TLS listeners whose certificate the test picks, and who-registered reports")
 	fixtures := flag.String("trust-fixtures", "", "write the certificates of the Android trust test to this folder and exit")
@@ -100,9 +106,11 @@ func main() {
 	}
 	defer host.close()
 
-	api := &api{token: *token, item: *item, host: host, pin: pki.pin, port: *port, lab: trustLab}
+	api := &api{token: *token, profile: *profile, item: *item, host: host, pin: pki.pin, port: *port, lab: trustLab}
 	handler := api.routes()
-	host.serveMedia(logMedia("direct", handler))
+	if err := host.serveMedia(logMedia("direct", handler)); err != nil {
+		log.Fatalf("mockserver: host media server: %v", err)
+	}
 
 	tcp := &http.Server{
 		Addr:              ":" + strconv.Itoa(*port),
@@ -119,7 +127,7 @@ func main() {
 		labServers = trustLab.listen(*port, handler, errs)
 	}
 
-	ready, err := json.Marshal(map[string]any{"port": *port, "engine_port": *enginePort, "tls_pin": pki.pin, "token": *token, "item": *item, "lab": trustLab != nil})
+	ready, err := json.Marshal(map[string]any{"port": *port, "engine_port": *enginePort, "tls_pin": pki.pin, "token": *token, "profile": *profile, "item": *item, "lab": trustLab != nil})
 	if err != nil {
 		log.Fatalf("mockserver: %v", err)
 	}

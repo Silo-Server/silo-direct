@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a throwaway package that links the Swift package beside a second static-library XCFramework, for the iOS simulator,
-# and fails when the build fails.
+# and fails when the build fails or the built SiloDirect resource bundle lacks the package's notices.
 #
 # Usage: scripts/check-apple-consumer.sh OUT_DIR [URL VERSION]
 #   OUT_DIR  receives neighbor/ (the second XCFramework), consumer/ (the package) and derived/ (xcodebuild's derived data)
@@ -105,4 +105,13 @@ if ! grep -q 'module Neighbor' "$products/include/module.modulemap" 2>/dev/null 
 		"so this build did not test the collision" >&2
 	exit 1
 fi
-echo "ok check-apple-consumer: SiloDirect links beside a second static XCFramework (iOS simulator)"
+# The notices an app ships with the package: both files sit at the root of the built SiloDirect resource bundle and equal the
+# checkout's (apple/Sources/SiloDirect/Resources/ holds copies, which CI also compares with the root).
+bundle=$products/SiloDirect_SiloDirect.bundle
+for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
+	cmp -s "$bundle/$notice" "$root/$notice" || {
+		echo "FAIL check-apple-consumer: $bundle/$notice is missing or differs from the checkout's $notice" >&2
+		exit 1
+	}
+done
+echo "ok check-apple-consumer: SiloDirect links beside a second static XCFramework (iOS simulator) and carries its notices"

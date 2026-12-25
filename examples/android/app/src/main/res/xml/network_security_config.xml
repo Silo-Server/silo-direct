@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The two things the bundle needs from an app (contract/v1.md, "Platform Setup"): cleartext HTTP to 127.0.0.1, where the
+<!-- The two things the bundle needs from an app (contract/v2.md, "Declare the Floors"): cleartext HTTP to 127.0.0.1, where the
      gateway serves Direct media, and, for this example only, trust in the mock server's CA. A real app drops the
      trust-anchors block: its server's certificate is already trusted. -->
 <network-security-config>

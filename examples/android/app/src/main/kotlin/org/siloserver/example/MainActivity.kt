@@ -38,7 +38,7 @@ class MainActivity : Activity() {
             },
         )
 
-        val run = Integration(applicationContext, ExampleConfig(BuildConfig.EXAMPLE_BASE_URL, BuildConfig.EXAMPLE_TOKEN, BuildConfig.EXAMPLE_ITEM))
+        val run = Integration(applicationContext, ExampleConfig(BuildConfig.EXAMPLE_BASE_URL, BuildConfig.EXAMPLE_TOKEN, BuildConfig.EXAMPLE_PROFILE, BuildConfig.EXAMPLE_ITEM))
         integration = run
         scope.launch {
             val result = withContext(Dispatchers.Default) { run.run { player -> playerView.player = player } }
@@ -56,6 +56,6 @@ class MainActivity : Activity() {
 }
 
 /** What the example needs to reach a server. In a real app these come from the sign-in; here the build writes them in. */
-data class ExampleConfig(val baseUrl: String, val token: String, val itemId: String)
+data class ExampleConfig(val baseUrl: String, val token: String, val profileId: String, val itemId: String)
 
 internal fun JSONObject.putList(name: String, values: List<String>) = put(name, org.json.JSONArray(values))

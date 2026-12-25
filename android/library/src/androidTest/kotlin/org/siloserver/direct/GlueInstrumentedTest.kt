@@ -2,6 +2,8 @@ package org.siloserver.direct
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
@@ -226,8 +228,25 @@ class PlatformObserverInstrumentedTest {
         fail("the network did not settle in 30 s; states seen: $states")
     }
 
+    // The last state says about the default network what Android says, once the callbacks are in.
+    private fun assertAgreesWithAndroid(moment: String) {
+        settle()
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val network = connectivity.activeNetwork!!
+        val metered = connectivity.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED ||
+            !connectivity.getNetworkCapabilities(network)!!.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val name = connectivity.getLinkProperties(network)!!.interfaceName
+        val state = states.last()
+        assertEquals("the cost $moment; states seen: $states", if (metered) "metered" else "unmetered", state.getString("network_cost"))
+        assertEquals("the default route $moment; states seen: $states", name, state.getString("default_route_interface"))
+        val interfaces = state.getJSONArray("interfaces")
+        assertTrue("$name is not listed $moment: $state", (0 until interfaces.length()).any { interfaces.getJSONObject(it).getString("name") == name })
+    }
+
+    // The state is all the engine knows of the network: it agrees with Android at start, and for a network that connects
+    // afterwards. Android before 8.0 sends a new network's capabilities and link properties only when they next change.
     @Test
-    fun theFirstStateIsPushedAtOnceAndCarriesTheInterfaces() {
+    fun theStateAgreesWithAndroidAtStartAndForANetworkThatConnectsAgain() {
         PlatformObserver.start(context) { states.add(JSONObject(it)) }
         assertTrue("no state pushed by start", states.isNotEmpty())
         val first = states.first()
@@ -235,6 +254,24 @@ class PlatformObserverInstrumentedTest {
         assertTrue(first.getBoolean("foreground"))
         assertFalse("the platform state names a background claim, which each client holds now: $first", first.has("background_media"))
         assertTrue("no interfaces in $first", first.getJSONArray("interfaces").length() > 0)
+        assertAgreesWithAndroid("after start")
+
+        // The default network's transport goes off and on again, so a network connects while the observer runs.
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val before = connectivity.activeNetwork
+        val wifi = connectivity.getNetworkCapabilities(before)!!.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val transport = if (wifi) NetworkCapabilities.TRANSPORT_WIFI else NetworkCapabilities.TRANSPORT_CELLULAR
+        val service = if (wifi) "wifi" else "data"
+        shell("svc $service disable")
+        try {
+            waitFor("the default network gone") { connectivity.activeNetwork != before }
+        } finally {
+            shell("svc $service enable")
+        }
+        waitFor("the default network back", seconds = 90) {
+            connectivity.getNetworkCapabilities(connectivity.activeNetwork)?.hasTransport(transport) == true
+        }
+        assertAgreesWithAndroid("after the network connected again")
     }
 
     @Test
@@ -383,7 +420,7 @@ class ClientConstructionInstrumentedTest {
 
 class LatestStatusInstrumentedTest {
     private fun status(generation: Long) =
-        Status(generation, EngineState.OFF, PathLabel.REGULAR, MediaTransport.REGULAR, AdviceReason.EMPTY, emptyList(), false, emptyList())
+        Status(generation, EngineState.OFF, PathLabel.REGULAR, MediaTransport.REGULAR, AdviceReason.EMPTY, emptyList(), false, emptyList(), false, AdviceReason.EMPTY, false)
 
     // The wait thread and status() read the Go status and then publish it; when the older read publishes last it must not win.
     @Test
@@ -445,7 +482,6 @@ class ErrorMappingInstrumentedTest {
             JSONException("Value $url of type java.lang.String cannot be converted to JSONObject").asDirect(),
             runCatching { parseStatus(url) }.exceptionOrNull()!!,
             runCatching { parsePlanRoute(url) }.exceptionOrNull()!!,
-            runCatching { parseComparison(url) }.exceptionOrNull()!!,
             runCatching { parseProbeRoute(url) }.exceptionOrNull()!!,
         )
         for (failure in failures) {
@@ -493,7 +529,6 @@ class ContractDecodingInstrumentedTest {
                 """{"id":"a2","generation":4,"type":"refresh_capability","operation":"register","status":401},""" +
                 """{"id":"a3","generation":4,"type":"replan","plan_id":"p1","media_transport":"regular","require_http11":true,"reason":"udp_slow"},""" +
                 """{"id":"a4","generation":4,"type":"stop_direct_only","plan_id":"p2","reason":"path_lost"},""" +
-                """{"id":"a5","generation":4,"type":"regular_sample","sample_id":"s1","plan_id":"p3","max_bytes":65536,"max_ms":2000,"require_http11":false},""" +
                 """{"id":"a6","generation":4,"type":"reopen_plans","plan_ids":["p1","p2"]},""" +
                 """{"id":"a7","generation":4,"type":"teleport","beam":"x"}]}""",
         ).actions
@@ -503,7 +538,6 @@ class ContractDecodingInstrumentedTest {
                 Action.RefreshCapability("a2", 4, "register", 401),
                 Action.Replan("a3", 4, "p1", MediaTransport.REGULAR, true, FailureReason.UDP_SLOW),
                 Action.StopDirectOnly("a4", 4, "p2", FailureReason("path_lost")),
-                Action.RegularSample("a5", 4, "s1", "p3", 65536, 2000, false),
                 Action.ReopenPlans("a6", 4, listOf("p1", "p2")),
                 Action.Unknown("a7", 4, "teleport"),
             ),
@@ -532,15 +566,5 @@ class ContractDecodingInstrumentedTest {
             val failure = runCatching { parsePlanRoute(bad) }.exceptionOrNull()
             assertEquals(bad, ErrorCode.INTERNAL, (failure as SiloDirectException).code)
         }
-    }
-
-    @Test
-    fun aReadingTakesAndKeepsItsEnums() {
-        val reading = Reading(Reading.Transport.REGULAR, 1000, 2000, 3, 4, 1, Reading.Source.SAMPLE, Reading.HttpProtocol.H2, false, "s1")
-        val json = JSONObject(reading.toJson())
-        assertEquals("regular", json.getString("class"))
-        assertEquals("sample", json.getString("source"))
-        assertEquals("h2", json.getString("protocol"))
-        assertEquals(reading, Reading.from(json))
     }
 }

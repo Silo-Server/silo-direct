@@ -24,8 +24,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	peer "github.com/darthShadow/shunpike/engine/peerhttp3"
-
 	"github.com/Silo-Server/silo-direct/internal/conformance"
 	"github.com/Silo-Server/silo-direct/silodirect"
 )
@@ -37,6 +35,9 @@ const (
 	ticketHeader = "Silo-Signaling-Ticket"
 	// lowPowerState is the platform state that --low-power installs.
 	lowPowerState = `{"low_power":true,"foreground":true,"route_epoch":1}`
+	// unmeteredState is the platform state of any other play run. The automatic speed
+	// check runs on unmetered networks only, and no glue here reports the network.
+	unmeteredState = `{"foreground":true,"network_cost":"unmetered"}`
 )
 
 func main() {
@@ -93,9 +94,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if o.mode == "cold" {
 		rec = conformance.RunCold(ctx, cfg)
 	} else {
+		state := unmeteredState
 		if o.lowPower {
-			silodirect.SetPlatform(lowPowerState)
+			state = lowPowerState
 		}
+		silodirect.SetPlatform(state)
 		rec = conformance.RunPlay(ctx, cfg)
 	}
 	if err := conformance.Print(stdout, rec); err != nil {
@@ -131,7 +134,7 @@ func load(o options) (conformance.Config, error) {
 		if req.TLSPin == "" {
 			return conformance.Config{}, errors.New("an https origin needs a tls_pin")
 		}
-		tlsConf = peer.PinnedTLS(req.TLSPin)
+		tlsConf = conformance.PinnedTLS(req.TLSPin)
 	}
 	return conformance.Config{
 		Request: req, Script: ops, StateDir: o.state, ForcedRegular: o.forcedRegular,
@@ -143,7 +146,8 @@ func load(o options) (conformance.Config, error) {
 	}, nil
 }
 
-// newFacade makes the real facade the play mode drives.
+// newFacade makes the real facade the play mode drives. Debug keeps the result of
+// each automatic speed check in the run's standard error.
 func newFacade(key []byte, req conformance.Request) (conformance.Facade, error) {
-	return silodirect.New(&silodirect.Config{BaseURL: req.Origin, DeviceID: "conformance", NodeKey: key})
+	return silodirect.New(&silodirect.Config{BaseURL: req.Origin, DeviceID: "conformance", NodeKey: key, Debug: true})
 }

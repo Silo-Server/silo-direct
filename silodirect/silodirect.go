@@ -3,7 +3,7 @@
 // It is the Silo adapter over shunpike's generic device core: it reads Silo's
 // capability document, maps enrollment results and problem codes, projects V3
 // playback plans onto core routes, and encodes the core's status for the Kotlin and
-// Swift clients as the JSON of contract v1. Every call that can fail returns an
+// Swift clients as the JSON of contract v2. Every call that can fail returns an
 // error whose text is JSON, {"code":"<code>","detail":"<detail>"} (the codes are
 // stale, closed, plan_not_runnable, invalid_argument, not_ready, cancelled and
 // internal), with no detail member when there is none; a detail holds no header
@@ -31,7 +31,8 @@ import (
 	"github.com/Silo-Server/silo-direct/internal/redact"
 )
 
-// ticketHeader carries the enrollment ticket on every coordination request.
+// ticketHeader carries the enrollment ticket on every coordination request and on
+// the automatic speed check's requests on the regular path.
 const ticketHeader = "Silo-Signaling-Ticket"
 
 // probePath is the one route a probe opens.
@@ -41,24 +42,25 @@ const probePath = "/api/v2/playback/bandwidth-probe"
 // implements it; a test passes a fake.
 type core interface {
 	SetHost(device.Host) error
+	RefreshHost(device.Host) error
 	SetStrict(bool)
 	SetLocalRoute(bool)
-	SetBackgroundMedia(bool)
+	SetBackgroundActive(bool)
+	SetKeepWarm(bool)
 	SetCredential(requestID string, h http.Header, expires time.Time) error
 	RefuseCredential(requestID, reason string) error
 	DeferCredential(requestID string) error
+	RetryEnrollment()
 	RotateKey(requestID string) error
 	NodeKey() []byte
 	NoteIntent(device.Intent)
 	Advise(context.Context) device.Advice
+	AwaitPath(context.Context) error
 	StageRoute(ctx context.Context, r device.Route) (wireplan.Staged, error)
 	FailOpen(id, reason string) device.RouteRef
 	CloseRoute(device.RouteRef)
-	RecordReading(device.Reading) error
-	FailSample(sampleID string) error
 	DismissAction(actionID, routeID string) error
 	SetRouteHeaders(ref device.RouteRef, h http.Header, resources []http.Header) error
-	Comparison() device.Comparison
 	Status() device.Status
 	WaitChange(ctx context.Context, after int64) (int64, error)
 	Close() error
@@ -90,6 +92,8 @@ type Client struct {
 	calls *calls
 	// deviceID is the value of the X-Silo-Device-Id header on every media and probe request.
 	deviceID string
+	// tickets signs the automatic speed check's requests on the regular path.
+	tickets *ticketCache
 
 	// mu is the session lock: it guards every field below and is held across a plan's
 	// activation, so the swap of a session's live open is one step. It sits above the
@@ -119,7 +123,8 @@ func New(c *Config) (*Client, error) {
 	if err := mediaauth.DeviceID(c.DeviceID); err != nil {
 		return nil, invalid(err.Error())
 	}
-	dcfg := device.Config{NodeKey: c.NodeKey}
+	tickets := &ticketCache{}
+	dcfg := device.Config{NodeKey: c.NodeKey, RegularAuth: tickets.authorize}
 	if c.Debug {
 		// Each line names the device, so a log that two clients in one process write can be told apart.
 		dcfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})).With("device", c.DeviceID)
@@ -128,12 +133,16 @@ func New(c *Config) (*Client, error) {
 	if err != nil {
 		return nil, coded(err)
 	}
-	return newClient(realCore{dc}, base, c.DeviceID), nil
+	// An unpaced Direct stream of an automatic client that runs below what its video
+	// needs leaves Direct once a check finds the regular path fast enough. The check
+	// sends data, so it runs on unmetered networks only.
+	dc.SetSpeedWatch(true, false)
+	return newClient(realCore{dc}, base, c.DeviceID, tickets), nil
 }
 
-func newClient(c core, base *url.URL, deviceID string) *Client {
+func newClient(c core, base *url.URL, deviceID string, tickets *ticketCache) *Client {
 	return &Client{
-		core: c, base: base, deviceID: deviceID, calls: newCalls(),
+		core: c, base: base, deviceID: deviceID, tickets: tickets, calls: newCalls(),
 		staged: map[string]*planOpen{}, live: map[string]*planOpen{}, sessions: map[string]*planOpen{}, failed: map[string][]device.RouteRef{},
 	}
 }
@@ -163,13 +172,30 @@ type Config struct {
 // SetCapability takes the capability document, as fetched. A document that says
 // Direct is unusable here, cannot be read, or holds an unusable value leaves the
 // client with no host: every advice is regular until a usable document arrives.
-func (c *Client) SetCapability(doc string) error {
+// Every call ends a credential refusal.
+func (c *Client) SetCapability(doc string) error { return c.applyCapability(doc, c.core.SetHost) }
+
+// RefreshCapability takes a capability document fetched again for the same
+// sign-in: on foreground, a profile change, an invalidation event or a
+// refresh_capability action. It applies the document as SetCapability does,
+// except that a credential refusal and the enrollment back-off hold while the
+// document names the same Direct server details and availability.
+func (c *Client) RefreshCapability(doc string) error {
+	if c.closed.Load() {
+		return errClosed
+	}
+	return c.applyCapability(doc, c.core.RefreshHost)
+}
+
+// applyCapability parses doc and gives the host to apply, which is the core's SetHost or
+// RefreshHost. A document that cannot be applied leaves the client with no host.
+func (c *Client) applyCapability(doc string, apply func(device.Host) error) error {
 	h, err := capability.Parse([]byte(doc), c.base)
 	if err == nil {
-		err = c.core.SetHost(h)
+		err = apply(h)
 	}
 	if err != nil {
-		_ = c.core.SetHost(device.Host{})
+		_ = apply(device.Host{})
 	}
 	return coded(err)
 }
@@ -196,27 +222,76 @@ func (c *Client) connectionPath() string {
 // SetLocalRoute takes the app's Local route state.
 func (c *Client) SetLocalRoute(active bool) { c.core.SetLocalRoute(active) }
 
-// SetBackgroundMedia takes this client's claim that it plays media while the app is
-// in the background. While the claim holds, the client keeps its gateway listener and
-// engine; another client's claim does not keep this one. Close drops the claim.
-func (c *Client) SetBackgroundMedia(playing bool) { c.core.SetBackgroundMedia(playing) }
+// SetBackgroundActive takes this client's claim that the app still has work for it
+// while the app is in the background, such as media it plays or downloads there.
+// While the claim holds, the client keeps its gateway listener and engine; another
+// client's claim does not keep this one. Close drops the claim.
+func (c *Client) SetBackgroundActive(active bool) { c.core.SetBackgroundActive(active) }
+
+// SetKeepWarm takes whether the app wants the engine kept running for this
+// client: on while the app is in the foreground and this client's account is
+// in use, off otherwise. The bundle stops applying it under low power, on the
+// Local route, while a refusal holds, after a refresh_capability action until
+// a new document arrives, and on a network that blocks UDP.
+func (c *Client) SetKeepWarm(on bool) { c.core.SetKeepWarm(on) }
 
 // SetTicket answers an enroll action. ErrStale if the enroll action was superseded.
+// The client keeps a ticket the core takes, in memory only, for the automatic speed
+// check, until a newer one replaces it or Close.
 func (c *Client) SetTicket(enrollID, ticket string, expiresAtUnixMs int64) error {
+	c.tickets.mu.Lock()
+	defer c.tickets.mu.Unlock()
+	if c.closed.Load() {
+		return errClosed
+	}
 	if ticket == "" {
 		return invalid("the ticket is empty")
 	}
 	h := http.Header{}
 	h.Set(ticketHeader, ticket)
-	return coded(c.core.SetCredential(enrollID, h, time.UnixMilli(expiresAtUnixMs)))
+	if err := c.core.SetCredential(enrollID, h, time.UnixMilli(expiresAtUnixMs)); err != nil {
+		return coded(err)
+	}
+	c.tickets.ticket = ticket
+	return nil
+}
+
+// ticketCache holds the enrollment ticket the core took last.
+type ticketCache struct {
+	// mu is held across the core's SetCredential and the store of the ticket, so two
+	// calls cannot leave the core with one ticket and the cache with the other.
+	mu     sync.Mutex
+	ticket string
+}
+
+var errNoTicket = errors.New("no enrollment ticket")
+
+// authorize is the core's device.Config.RegularAuth: it adds the ticket, and nothing
+// else, to one speed test request on the regular path.
+func (t *ticketCache) authorize(r *http.Request) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ticket == "" {
+		return errNoTicket
+	}
+	r.Header.Set(ticketHeader, t.ticket)
+	return nil
+}
+
+func (t *ticketCache) clear() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ticket = ""
 }
 
 // EnrollFailed takes the problem code of a failed enrollment. A node key that
 // another device holds rotates the key; a device limit, a disabled capability or a
-// session that cannot enroll holds advice regular until the next capability
-// document, and an expired session says so; any other code, or none, retires the
-// request and the bundle asks again after a back-off. ErrStale if the request was
-// superseded.
+// session that cannot enroll holds advice regular until SetCapability, a
+// RefreshCapability document that changes the server's Direct details or
+// availability, or a change of connection path; RetryEnrollment also ends a device
+// limit or a disabled capability, and leaves an expired session, which says so. Any
+// other code, or none, retires the request and the bundle asks again after a
+// back-off. ErrStale if the request was superseded.
 func (c *Client) EnrollFailed(enrollID, code string) error {
 	switch code {
 	case "direct_node_key_conflict":
@@ -229,6 +304,18 @@ func (c *Client) EnrollFailed(enrollID, code string) error {
 		return coded(c.core.RefuseCredential(enrollID, "session_expired"))
 	}
 	return coded(c.core.DeferCredential(enrollID))
+}
+
+// RetryEnrollment ends a device_limit or capability_unavailable refusal and
+// the enrollment back-off's doubling, for a start or speed test the user asked
+// for, never for autoplay or on a timer. It leaves a session_expired refusal,
+// which SetCapability after a new sign-in ends. The next enrollment still waits
+// at least 5 s after the last deferred one. It does nothing after Close.
+func (c *Client) RetryEnrollment() {
+	if c.core.Status().Refusal == "session_expired" {
+		return
+	}
+	c.core.RetryEnrollment()
 }
 
 // NoteIntent takes "detail" or "play". Any other kind is ignored.
@@ -275,6 +362,31 @@ func (c *Client) MediaTransport(callID int64) (string, error) {
 	return string(b), nil
 }
 
+// AwaitPath waits, on an automatic device, for the bundle's search for a direct
+// path, and counts as a play intent. It returns nil once a start can be encoded:
+// the path is ready, the search ended or ran out, or no search can run. On a
+// direct_only device, and while the app is in the background, it returns at
+// once. callID names the call for Cancel; it returns cancelled when a Cancel
+// ends the wait, and closed after Close. Call it off the main thread.
+func (c *Client) AwaitPath(callID int64) error {
+	if c.closed.Load() {
+		return errClosed
+	}
+	ctx, end, err := c.calls.begin(callID)
+	if err != nil {
+		return err
+	}
+	defer end()
+	err = c.core.AwaitPath(ctx)
+	switch {
+	case c.closed.Load():
+		return errClosed
+	case ctx.Err() != nil:
+		return errCancelled
+	}
+	return coded(err)
+}
+
 // Cancel ends the call that holds callID: a waiting call returns cancelled. A Cancel
 // that arrives before its call starts makes that call return cancelled as soon as it
 // starts, and is forgotten after half a minute.
@@ -282,7 +394,7 @@ func (c *Client) Cancel(callID int64) { c.calls.cancel(callID) }
 
 // OpenProbe waits for readiness and returns ProbeRoute JSON. The URL serves one GET
 // of the speed-test route with exactly the size and media_transport=direct, and
-// stops working when that GET ends or 10 s after the call. When no direct path is
+// stops working when that GET ends or 10 s after OpenProbe returns. When no direct path is
 // ready within the budget it returns not_ready, never a regular reading. callID names
 // the call for Cancel, which ends the wait with cancelled. authorization is
 // MediaAuthorization JSON: the gateway sends its bearer and the device ID on the probe's
@@ -335,23 +447,6 @@ func (c *Client) OpenProbe(callID int64, sizeBytes int64, authorization string) 
 	return string(b), nil
 }
 
-// RecordReading takes a finished speed reading, Reading JSON.
-func (c *Client) RecordReading(reading string) error {
-	r, err := decodeReading(reading)
-	if err != nil {
-		return err
-	}
-	return coded(c.core.RecordReading(r))
-}
-
-// SampleFailed says the app could not take the regular sample that a regular_sample
-// action asked for. The action is retired, the route is not sampled again and no
-// reading is written. ErrStale if the sample is gone.
-func (c *Client) SampleFailed(sampleID string) error { return coded(c.core.FailSample(sampleID)) }
-
-// SpeedComparison returns Comparison JSON.
-func (c *Client) SpeedComparison() string { return string(encodeComparison(c.core.Comparison())) }
-
 // Status returns Status JSON, including pending actions.
 func (c *Client) Status() string {
 	st := c.core.Status()
@@ -388,9 +483,11 @@ func (c *Client) WaitChange(timeoutMs int64) (int64, error) {
 	return gen, coded(err)
 }
 
-// Close ends the client. It drops every staged plan and forgets every open.
+// Close ends the client. It drops every staged plan, forgets every open and the ticket.
 func (c *Client) Close() error {
 	c.closed.Store(true)
+	// Released before the core closes: the core waits for a running speed check, which takes this lock to sign a request.
+	c.tickets.clear()
 	c.mu.Lock()
 	var stages []*planOpen
 	for _, o := range c.staged {
@@ -434,4 +531,21 @@ func SetTrustVerifier(v TrustVerifier) {
 		return
 	}
 	device.SetTrustVerifier(v.Verify)
+}
+
+// SocketBinder binds a socket to the unmetered network. Bind returns an error when
+// there is none, which fails the dial, and it does not close fd.
+type SocketBinder interface {
+	Bind(fd int) error
+}
+
+// SetSocketBinder installs the process-wide socket binder, which keeps the automatic
+// speed check off metered data. Android only: with none installed, a check there
+// sends nothing.
+func SetSocketBinder(b SocketBinder) {
+	if b == nil {
+		device.SetSocketBinder(nil)
+		return
+	}
+	device.SetSocketBinder(b.Bind)
 }

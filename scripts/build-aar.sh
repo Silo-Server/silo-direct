@@ -50,6 +50,10 @@ glue=$shunpike/device/android
 rm -rf "$out/repo" "$out/android"
 cp -R "$root/android" "$out/android"
 rm -rf "$out/android/.gradle" "$out/android/.kotlin" "$out/android/library/build" "$out/android/build"
+# The notices ride in the AAR as assets, so an app that bundles it can show them (the contract, step 1); the copy sits in
+# the build copy, never in the checkout, and scripts/check-android-consumer.sh compares it with the root files.
+mkdir -p "$out/android/library/src/main/assets/silo-direct"
+cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.txt" "$out/android/library/src/main/assets/silo-direct/"
 cd "$out/android"
 ./gradlew --console=plain --no-daemon :library:publishReleasePublicationToLocalRepository \
 	-PsilodirectAar="$out/gomobile/silodirect.aar" \

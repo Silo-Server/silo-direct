@@ -4,6 +4,7 @@
 # Usage: scripts/build-xcframework.sh OUT_DIR
 #   OUT_DIR  receives slices/ (scripts/build-apple.sh's output), SiloDirectC.xcframework, SiloDirectC.xcframework.zip and
 #            checksum.txt (the zip's SwiftPM checksum). The XCFramework is also copied to apple/, where Package.swift names it.
+#            The zip holds LICENSE and THIRD_PARTY_NOTICES.txt beside the framework, and OUT_DIR holds the copies it zipped.
 #
 # Each slice ships its header and module.modulemap in Headers/SiloDirectC/; the map's `link framework` lines make a consumer
 # link what Go's runtime needs without a linker setting of its own. Needs macOS with Xcode and Go.
@@ -56,8 +57,19 @@ EOF
 	# A file copied over one from an earlier run keeps that file's mode, whatever the umask.
 	chmod -R u=rwX,go=rX SiloDirectC.xcframework
 	find SiloDirectC.xcframework -exec touch -h -t 198001010000 {} +
-	find SiloDirectC.xcframework | sort | /usr/bin/zip -q -X -@ SiloDirectC.xcframework.zip
+	# The notices ride in the zip beside the framework, for an app that takes the zip without SwiftPM (the contract, step 1).
+	cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.txt" .
+	chmod u=rw,go=r LICENSE THIRD_PARTY_NOTICES.txt
+	touch -t 198001010000 LICENSE THIRD_PARTY_NOTICES.txt
+	{ find SiloDirectC.xcframework; echo LICENSE; echo THIRD_PARTY_NOTICES.txt; } | sort | /usr/bin/zip -q -X -@ SiloDirectC.xcframework.zip
 )
+zipped=$(unzip -Z1 "$out/SiloDirectC.xcframework.zip")
+for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
+	grep -qx "$notice" <<<"$zipped" || {
+		echo "FAIL build-xcframework: the zip holds no $notice beside the framework" >&2
+		exit 1
+	}
+done
 (cd "$root/apple" && swift package compute-checksum "$out/SiloDirectC.xcframework.zip") >"$out/checksum.txt"
 
 rm -rf "$root/apple/SiloDirectC.xcframework"

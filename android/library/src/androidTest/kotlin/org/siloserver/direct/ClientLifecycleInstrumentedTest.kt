@@ -121,14 +121,17 @@ class ClientLifecycleInstrumentedTest {
         client.setConnectionPath(ConnectionPath.DIRECT_ONLY)
         client.setLocalRoute(true)
         client.noteIntent(Intent.DETAIL)
+        client.retryEnrollment()
+        client.setKeepWarm(true)
         runBlocking { client.close() }
         fun closed(call: suspend () -> Unit) = assertEquals(ErrorCode.CLOSED, (runCatching { runBlocking { call() } }.exceptionOrNull() as? SiloDirectException)?.code)
         closed { client.status() }
-        closed { client.speedComparison() }
         closed { client.setCapability(capabilityDocument()) }
+        closed { client.refreshCapability(capabilityDocument()) }
         closed { client.setTicket("e", "t", 4_102_444_800_000) }
         closed { client.enrollFailed("e", "x") }
         closed { client.mediaTransport() }
+        closed { client.awaitPath() }
         closed { client.openPlan("{}", MediaAuthorization("token")) }
         closed { client.openProbe(1, MediaAuthorization("token")) }
     }
@@ -344,7 +347,7 @@ class ClientLifecycleInstrumentedTest {
                 gate.countDown()
                 closing.join()
             }
-            assertEquals(ErrorCode.CLOSED, (runCatching { client.speedComparison() }.exceptionOrNull() as? SiloDirectException)?.code)
+            assertEquals(ErrorCode.CLOSED, (runCatching { client.status() }.exceptionOrNull() as? SiloDirectException)?.code)
         } finally {
             runBlocking { client.close() }
         }
@@ -443,16 +446,5 @@ class ClientLifecycleInstrumentedTest {
         val auth = MediaAuthorization("SECRET-BEARER", mapOf("X-Token" to "SECRET-HEADER"))
         assertEquals("MediaAuthorization([redacted])", auth.toString())
         assertFalse("$auth".contains("SECRET"))
-    }
-
-    @Test
-    fun aSampleThatNoActionListsIsStaleToReportAsFailed() {
-        val client = newClient(FakeKeys())
-        try {
-            val failure = runCatching { client.sampleFailed("no-such-sample") }.exceptionOrNull()
-            assertEquals(ErrorCode.STALE, (failure as? SiloDirectException)?.code)
-        } finally {
-            runBlocking { client.close() }
-        }
     }
 }

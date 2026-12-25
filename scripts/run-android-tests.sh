@@ -136,7 +136,10 @@ import re, sys
 
 # A test that cannot run on a system image says so and is listed here, with the API that cannot drive it. Any other skip fails.
 allowed_skips = {
-    "24": {"leavingWifiRaisesTheEpochAndChangesTheInterfaces": "the API 24 image has no Wi-Fi: its only network is eth0"},
+    "24": {
+        "leavingWifiRaisesTheEpochAndChangesTheInterfaces": "the API 24 image has no Wi-Fi: its only network is eth0",
+        "aSlowStreamOnAnUnmeteredNetworkSendsASpeedCheck": "the API 24 image's only network is mobile data, which Android reports metered",
+    },
 }.get(sys.argv[2], {})
 # The runner reports each test twice: code 1 when it starts, then one of these codes when it ends. An assumption that fails
 # (Assume.assumeTrue) and an @Ignore are skips; any other code is a failure.

@@ -26,7 +26,13 @@ let package = Package(
             name: "SiloDirect",
             dependencies: ["SiloDirectC", "ShunpikeDevice"],
             path: "\(sources)/SiloDirect",
-            resources: [.process("PrivacyInfo.xcprivacy")]
+            // Resources/LICENSE and Resources/THIRD_PARTY_NOTICES.txt are copies of the root files (CI compares them), so they
+            // sit at the root of the resource bundle and SiloDirectClient.licenseURL and .thirdPartyNoticesURL name them.
+            resources: [
+                .process("PrivacyInfo.xcprivacy"),
+                .copy("Resources/LICENSE"),
+                .copy("Resources/THIRD_PARTY_NOTICES.txt"),
+            ]
         ),
         // The Keychain checks, run as an app (scripts/run-apple-checks.sh): a package test bundle has no host app, so it has no
         // keychain entitlement. Not a product, so a package that depends on this one never sees it.

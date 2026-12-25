@@ -120,11 +120,6 @@ private func isLive(_ client: UInt, _ route: PlanRoute) -> Bool {
     return false
 }
 
-private func sampleAction(in status: Status) -> RegularSample? {
-    for action in status.actions { if case .regularSample(let sample) = action { return sample } }
-    return nil
-}
-
 private func reopenAction(in status: Status) -> ReopenPlans? {
     for action in status.actions { if case .reopenPlans(let reopen) = action { return reopen } }
     return nil
@@ -203,11 +198,6 @@ private struct Lab {
         _ = try await send("/mock/mode", device: "test", method: "POST", body: ["coord": coord, "signal": signal])
     }
 
-    /// Slows the progressive media route to `kbps` kilobits per second, below the plan's bitrate; 0 serves at full speed.
-    func setMediaKbps(_ kbps: Int) async throws {
-        _ = try await send("/mock/mode", device: "test", method: "POST", body: ["media_kbps": String(kbps)])
-    }
-
     /// The server's playback plan for a start with the direct transport.
     func directPlan(device: String) async throws -> Data {
         let start = try await send("/api/v2/playback/start", device: device, method: "POST", body: ["item_id": item, "media_transport": "direct"])
@@ -235,7 +225,9 @@ private struct Lab {
             guard let enroll = enrollAction(in: status) else { throw Failure(description: "no enroll action") }
             let answer = try JSONSerialization.jsonObject(with: try await send("/api/v2/direct-connections/enrollment", device: device, method: "POST",
                                                                                 body: ["node_key": enroll.nodeKey, "connection_path": enroll.connectionPath.rawValue])) as? [String: Any]
-            guard let ticket = answer?["ticket"] as? String, let expires = (answer?["expires_at"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) }) else {
+            // The expiry has milliseconds, which ISO8601DateFormatter does not read by default: drop the fraction.
+            guard let ticket = answer?["ticket"] as? String, let text = answer?["expires_at"] as? String,
+                  let expires = ISO8601DateFormatter().date(from: text.replacingOccurrences(of: #"\.[0-9]+"#, with: "", options: .regularExpression)) else {
                 throw Failure(description: "the enrollment answer has no ticket and expiry")
             }
             try await client.setTicket(enrollID: enroll.enrollID, ticket: ticket, expiresAtUnixMs: Int64(expires.timeIntervalSince1970 * 1000))
@@ -298,12 +290,10 @@ private final class Checks {
             } catch {
                 returnToApp()
                 try? await lab.setMode(coord: "good", signal: "good")
-                try? await lab.setMediaKbps(0)
                 throw error
             }
             returnToApp()
             try? await lab.setMode(coord: "good", signal: "good")
-            try? await lab.setMediaKbps(0)
         }
     }
 
@@ -407,13 +397,12 @@ private final class Checks {
             {"id":"a2","generation":4,"type":"refresh_capability","operation":"register","status":401},
             {"id":"a3","generation":4,"type":"replan","plan_id":"p1","media_transport":"regular","require_http11":true,"reason":"udp_slow"},
             {"id":"a4","generation":4,"type":"stop_direct_only","plan_id":"p2","reason":"path_lost"},
-            {"id":"a5","generation":4,"type":"regular_sample","sample_id":"s1","plan_id":"p3","max_bytes":65536,"max_ms":2000,"require_http11":false},
             {"id":"a6","generation":4,"type":"reopen_plans","plan_ids":["p1","p2"]},
             {"id":"a7","generation":4,"type":"teleport","beam":"x"}]}
             """#
             let actions = try JSONDecoder().decode(Status.self, from: Data(text.utf8)).actions
-            try expect(actions.count == 7, "decoded \(actions.count) actions, want 7")
-            try expect(actions.map(\.id) == ["a1", "a2", "a3", "a4", "a5", "a6", "a7"], "the ids are \(actions.map(\.id))")
+            try expect(actions.count == 6, "decoded \(actions.count) actions, want 6")
+            try expect(actions.map(\.id) == ["a1", "a2", "a3", "a4", "a6", "a7"], "the ids are \(actions.map(\.id))")
             guard case .enroll(let enroll) = actions[0] else { throw Failure(description: "the first action is \(actions[0])") }
             try expect(enroll.enrollID == "e1" && enroll.nodeKey == "nodekey:aa" && enroll.connectionPath == .directOnly && enroll.reason == "key_rotated", "enroll is \(enroll)")
             guard case .refreshCapability(let refresh) = actions[1] else { throw Failure(description: "the second action is \(actions[1])") }
@@ -422,11 +411,9 @@ private final class Checks {
             try expect(replan.planID == "p1" && replan.mediaTransport == .regular && replan.requireHTTP11 && replan.reason == .udpSlow, "replan is \(replan)")
             guard case .stopDirectOnly(let stop) = actions[3] else { throw Failure(description: "the fourth action is \(actions[3])") }
             try expect(stop.planID == "p2" && stop.reason == FailureReason(rawValue: "path_lost"), "stop is \(stop)")
-            guard case .regularSample(let sample) = actions[4] else { throw Failure(description: "the fifth action is \(actions[4])") }
-            try expect(sample.sampleID == "s1" && sample.planID == "p3" && sample.maxBytes == 65536 && sample.maxMs == 2000 && !sample.requireHTTP11, "sample is \(sample)")
-            guard case .reopenPlans(let reopen) = actions[5] else { throw Failure(description: "the sixth action is \(actions[5])") }
+            guard case .reopenPlans(let reopen) = actions[4] else { throw Failure(description: "the fifth action is \(actions[4])") }
             try expect(reopen.planIDs == ["p1", "p2"], "reopen is \(reopen)")
-            guard case .unknown(let unknown) = actions[6] else { throw Failure(description: "the seventh action is \(actions[6])") }
+            guard case .unknown(let unknown) = actions[5] else { throw Failure(description: "the sixth action is \(actions[5])") }
             try expect(unknown.type == "teleport", "unknown is \(unknown)")
         }
         await check("an action with a closed value this package has no name for does not decode") {
@@ -562,6 +549,8 @@ private final class Checks {
                 for _ in 0..<5 {
                     let status = try await client.status()
                     try expect(enrollAction(in: status) == nil, "a status offered an enroll while its node key was unsaved: \(status.actions)")
+                    // The status without its enroll actions still carries the fields the library read.
+                    try expect(status.offered, "the status without its enroll actions lost offered")
                 }
                 try expect(!seen.all.contains { enrollAction(in: $0)?.reason == "key_rotated" }, "the stream offered the rotated key's enroll before the save")
                 failing.set(false)
@@ -698,11 +687,13 @@ private final class Checks {
             await client.setConnectionPath(.directOnly)
             await client.setLocalRoute(true)
             await client.noteIntent(.detail)
-            await client.setBackgroundMedia(true)
+            await client.setBackgroundActive(true)
+            await client.retryEnrollment()
+            await client.setKeepWarm(true)
             await client.close()
             try await expectCode(.closed) { _ = try await client.status() }
-            try await expectCode(.closed) { _ = try await client.speedComparison() }
             try await expectCode(.closed) { try await client.setCapability(capabilityDocument()) }
+            try await expectCode(.closed) { try await client.refreshCapability(capabilityDocument()) }
             try await expectCode(.closed) { try await client.setTicket(enrollID: "e", ticket: "t", expiresAtUnixMs: 4_102_444_800_000) }
             try await expectCode(.closed) { try await client.enrollFailed(enrollID: "e", code: "x") }
             try await expectCode(.closed) { _ = try await client.openPlan(Data("{}".utf8), authorization: MediaAuthorization(bearer: "token")) }
@@ -918,27 +909,17 @@ private final class Checks {
             }
             await client.close()
         }
-        await check("a sample that no action lists is stale to report as failed") {
-            let client = try await SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name())
-            do {
-                try await expectCode(.stale) { try await client.sampleFailed(sampleID: "no-such-sample") }
-            } catch {
-                await client.close()
-                throw error
-            }
-            await client.close()
-        }
         await check("each client holds its own background claim, and closing one leaves the other working") {
             let first = try await SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name())
             let second = try await SiloDirectClient(baseURL: base, deviceID: "test-device", storageKey: name())
             do {
-                await first.setBackgroundMedia(true)
-                await second.setBackgroundMedia(true)
+                await first.setBackgroundActive(true)
+                await second.setBackgroundActive(true)
                 await first.close()
                 // The first client's claim ended with it: a claim after close does nothing, and the second client still answers.
-                await first.setBackgroundMedia(true)
+                await first.setBackgroundActive(true)
                 _ = try await second.status()
-                await second.setBackgroundMedia(false)
+                await second.setBackgroundActive(false)
             } catch {
                 await first.close()
                 await second.close()
@@ -1021,38 +1002,6 @@ private final class Checks {
             }
             await client.close()
         }
-        await labCheck("a slow direct play raises a regular sample, and reporting it failed clears the action and is stale the second time") { lab in
-            let handle = Latest<UInt>()
-            let device = lab.newDevice("sample")
-            let client = try await lab.enrolledClient(device: device, storageKey: name(), path: .automatic, handle: handle)
-            var reading: Task<Void, Never>?
-            do {
-                _ = try await awaitStatus(client, "a direct path") { $0.path == .direct }
-                // The plan asks for 200 kbps; the mock serves 64.
-                try await lab.setMediaKbps(64)
-                let route = try await openWhenRunnable(client, try await lab.directPlan(device: device), lab.authorization)
-                guard let stream = (try JSONSerialization.jsonObject(with: route.plan) as? [String: Any])?["stream"] as? [String: Any],
-                      let text = stream["url"] as? String, let url = URL(string: text)
-                else { throw Failure(description: "the route's plan has no stream URL") }
-                // The player: it reads the loopback URL, and the gateway meters the read.
-                reading = Task {
-                    guard let (bytes, _) = try? await URLSession.shared.bytes(from: url) else { return }
-                    do { for try await _ in bytes {} } catch {}
-                }
-                let status = try await awaitStatus(client, "a regular sample action", seconds: 60) { sampleAction(in: $0) != nil }
-                guard let sample = sampleAction(in: status) else { throw Failure(description: "no sample action") }
-                try await client.sampleFailed(sampleID: sample.sampleID)
-                let after = try await client.status()
-                try expect(sampleAction(in: after) == nil, "the sample action is still listed after it was reported failed: \(after.actions)")
-                try await expectCode(.stale) { try await client.sampleFailed(sampleID: sample.sampleID) }
-            } catch {
-                reading?.cancel()
-                await client.close()
-                throw error
-            }
-            reading?.cancel()
-            await client.close()
-        }
         await labCheck("the app leaving suspends the client with no background claim and leaves the one with a claim working") { lab in
             let claimHandle = Latest<UInt>()
             let plainHandle = Latest<UInt>()
@@ -1078,7 +1027,7 @@ private final class Checks {
                 let plainRoute = routes[1]
                 try expect(isLive(claimNative, claimRoute) && isLive(plainNative, plainRoute), "the control: a route is not live before the app leaves")
                 // The claim is the claiming client's own: the other client holds none, so it is the one that suspends.
-                await claiming.setBackgroundMedia(true)
+                await claiming.setBackgroundActive(true)
                 leaveApp()
                 try await waitFor("the client with no claim to close its route") { !isLive(plainNative, plainRoute) }
                 try expect(isLive(claimNative, claimRoute), "the client with the claim lost its route when the app left")

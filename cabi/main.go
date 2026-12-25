@@ -12,8 +12,8 @@
 //   - Every returned char* is allocated by this library. Free it with
 //     silodirect_free, and nothing else.
 //   - Strings in are NUL-terminated UTF-8 and stay the caller's.
-//   - There are no callbacks. SetTrustVerifier is Android only and takes a
-//     callback, so it has no export.
+//   - There are no callbacks. SetTrustVerifier and SetSocketBinder are Android
+//     only and take a callback, so they have no export.
 package main
 
 /*
@@ -112,6 +112,19 @@ func silodirect_set_capability(h C.uintptr_t, doc *C.char) *C.char {
 	return errText(c.SetCapability(C.GoString(doc)))
 }
 
+// silodirect_refresh_capability takes a capability document fetched again for the same
+// sign-in, as silodirect_set_capability does, except that a credential refusal and the
+// enrollment back-off hold while the document names the same Direct server details.
+//
+//export silodirect_refresh_capability
+func silodirect_refresh_capability(h C.uintptr_t, doc *C.char) *C.char {
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	return errText(c.RefreshCapability(C.GoString(doc)))
+}
+
 //export silodirect_set_connection_path
 func silodirect_set_connection_path(h C.uintptr_t, path *C.char) {
 	if c, _ := get(h); c != nil {
@@ -126,10 +139,20 @@ func silodirect_set_local_route(h C.uintptr_t, active C.int) {
 	}
 }
 
-//export silodirect_set_background_media
-func silodirect_set_background_media(h C.uintptr_t, playing C.bool) {
+//export silodirect_set_background_active
+func silodirect_set_background_active(h C.uintptr_t, active C.bool) {
 	if c, _ := get(h); c != nil {
-		c.SetBackgroundMedia(bool(playing))
+		c.SetBackgroundActive(bool(active))
+	}
+}
+
+// silodirect_set_keep_warm says whether the app wants the engine kept running for this
+// client, while the app is in the foreground and this client's account is in use.
+//
+//export silodirect_set_keep_warm
+func silodirect_set_keep_warm(h C.uintptr_t, on C.bool) {
+	if c, _ := get(h); c != nil {
+		c.SetKeepWarm(bool(on))
 	}
 }
 
@@ -149,6 +172,16 @@ func silodirect_enroll_failed(h C.uintptr_t, enrollID, code *C.char) *C.char {
 		return C.CString(msg)
 	}
 	return errText(c.EnrollFailed(C.GoString(enrollID), C.GoString(code)))
+}
+
+// silodirect_retry_enrollment ends a device_limit or capability_unavailable refusal, for
+// a start or speed test the user asked for. It leaves a session_expired refusal.
+//
+//export silodirect_retry_enrollment
+func silodirect_retry_enrollment(h C.uintptr_t) {
+	if c, _ := get(h); c != nil {
+		c.RetryEnrollment()
+	}
 }
 
 //export silodirect_note_intent
@@ -176,6 +209,19 @@ func silodirect_media_transport(h C.uintptr_t, callID C.longlong, out **C.char) 
 	}
 	*out = C.CString(advice)
 	return nil
+}
+
+// silodirect_await_path waits, on an automatic device, for the bundle's search for a
+// direct path, and counts as a play intent. It returns NULL once a start can be
+// encoded. call_id names the call for silodirect_cancel.
+//
+//export silodirect_await_path
+func silodirect_await_path(h C.uintptr_t, callID C.longlong) *C.char {
+	c, msg := get(h)
+	if c == nil {
+		return C.CString(msg)
+	}
+	return errText(c.AwaitPath(int64(callID)))
 }
 
 // silodirect_cancel ends the call that holds call_id, or the call that starts with
@@ -268,36 +314,6 @@ func silodirect_open_probe(h C.uintptr_t, callID, sizeBytes C.longlong, authoriz
 	}
 	*out = C.CString(route)
 	return nil
-}
-
-//export silodirect_sample_failed
-func silodirect_sample_failed(h C.uintptr_t, sampleID *C.char) *C.char {
-	c, msg := get(h)
-	if c == nil {
-		return C.CString(msg)
-	}
-	return errText(c.SampleFailed(C.GoString(sampleID)))
-}
-
-//export silodirect_record_reading
-func silodirect_record_reading(h C.uintptr_t, reading *C.char) *C.char {
-	c, msg := get(h)
-	if c == nil {
-		return C.CString(msg)
-	}
-	return errText(c.RecordReading(C.GoString(reading)))
-}
-
-// silodirect_speed_comparison returns Comparison JSON, or NULL for a handle
-// that is not open.
-//
-//export silodirect_speed_comparison
-func silodirect_speed_comparison(h C.uintptr_t) *C.char {
-	c, _ := get(h)
-	if c == nil {
-		return nil
-	}
-	return C.CString(c.SpeedComparison())
 }
 
 // silodirect_status returns Status JSON, or NULL for a handle that is not open.

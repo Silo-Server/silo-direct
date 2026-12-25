@@ -32,7 +32,7 @@ type document struct {
 	STUNServers      []string `json:"stun_servers"`
 	ACKDecimation    *bool    `json:"ack_decimation"`
 	ReceiveWindowMiB *int     `json:"receive_window_mib"`
-	QuietIdle        bool     `json:"quiet_idle"`
+	SpeedTestURL     string   `json:"speed_test_url"`
 	Hosts            []struct {
 		HostID  string `json:"host_id"`
 		NodeKey string `json:"node_key"`
@@ -84,28 +84,34 @@ func Parse(doc []byte, base *url.URL) (device.Host, error) {
 		TLSPin:          d.TLSPin,
 		STUNServers:     d.STUNServers,
 		ACKDecimation:   d.ACKDecimation,
-		Quiet:           d.QuietIdle,
 		StopOn:          append([]int(nil), stopOn...),
 	}
 	if d.ReceiveWindowMiB != nil {
 		h.ReceiveWindowMiB = *d.ReceiveWindowMiB
 	}
+	// A server without a speed test names no URL, and the host is usable without one.
+	if d.SpeedTestURL != "" {
+		if h.SpeedTestURL, err = resolve(base, d.SpeedTestURL); err != nil {
+			return device.Host{}, err
+		}
+	}
 	return h, nil
 }
 
-// resolve turns coordination_url into the absolute URL the engine appends its
-// operations to: a value that starts with "/" is appended to the saved base URL and
-// keeps its path; an absolute https URL is used as is.
+// resolve turns a URL of the document, coordination_url or speed_test_url, into an
+// absolute one: a value that starts with "/" is appended to the saved base URL and
+// keeps its path; an absolute https URL is used as is. The device package refuses a
+// speed_test_url that is not at the saved base URL's hostname and port.
 func resolve(base *url.URL, v string) (string, error) {
 	switch {
 	case strings.HasPrefix(v, "//"):
-		return "", invalid("the coordination URL is not a path or an https URL")
+		return "", invalid("a URL of the document is not a path or an https URL")
 	case strings.HasPrefix(v, "/"):
 		return base.Scheme + "://" + base.Host + strings.TrimRight(base.Path, "/") + v, nil
 	case strings.HasPrefix(v, "https://"):
 		return v, nil
 	}
-	return "", invalid("the coordination URL is not a path or an https URL")
+	return "", invalid("a URL of the document is not a path or an https URL")
 }
 
 func invalid(detail string) error { return fmt.Errorf("%w: %s", device.ErrInvalid, detail) }

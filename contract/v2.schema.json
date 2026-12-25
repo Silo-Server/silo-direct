@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://siloserver.org/schemas/silo-direct/contract-v1.schema.json",
-  "title": "Silo Direct Contract V1 JSON Shapes",
-  "description": "The JSON that crosses the silodirect facade: Error, TransportAdvice, MediaAuthorization, PlanRoute, ProbeRoute, Reading, Comparison, Status and its actions, and the shim-only PlatformState. Readers ignore unknown fields.",
+  "$id": "https://siloserver.org/schemas/silo-direct/contract-v2.schema.json",
+  "title": "Silo Direct Contract V2 JSON Shapes",
+  "description": "The JSON that crosses the silodirect facade: Error, TransportAdvice, MediaAuthorization, PlanRoute, ProbeRoute, Status and its actions, and the shim-only PlatformState. Readers ignore unknown fields.",
   "$defs": {
     "Error": {
       "type": "object",
@@ -28,7 +28,7 @@
     },
     "AdviceReason": {
       "anyOf": [
-        { "enum": ["", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "session_expired", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed"] },
+        { "enum": ["", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "session_expired", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed", "path_not_found"] },
         { "type": "string" }
       ]
     },
@@ -63,48 +63,12 @@
         "url": { "type": "string", "pattern": "^http://127\\.0\\.0\\.1:[0-9]+/d/[0-9a-f]{32}/api/v2/playback/bandwidth-probe\\?size=[0-9]+&media_transport=direct$" }
       }
     },
-    "Reading": {
-      "type": "object",
-      "required": ["class", "kbps", "bytes", "ms", "started_unix_ms", "lanes", "source", "protocol", "lower_bound", "sample_id"],
-      "properties": {
-        "class": { "enum": ["direct", "regular"] },
-        "kbps": { "type": "integer", "minimum": 0 },
-        "bytes": { "type": "integer", "minimum": 0 },
-        "ms": { "type": "integer", "minimum": 0 },
-        "started_unix_ms": { "type": "integer" },
-        "lanes": { "type": "integer", "minimum": 0 },
-        "source": { "enum": ["manual", "quick", "sample"] },
-        "protocol": { "enum": ["h1", "h2", "h3"] },
-        "lower_bound": { "type": "boolean" },
-        "sample_id": { "type": "string" }
-      }
-    },
-    "ComparedReading": {
-      "allOf": [
-        { "$ref": "#/$defs/Reading" },
-        {
-          "type": "object",
-          "required": ["age_s"],
-          "properties": { "age_s": { "type": "integer", "minimum": 0 } }
-        }
-      ]
-    },
-    "Comparison": {
-      "type": "object",
-      "required": ["comparable", "reason"],
-      "properties": {
-        "direct": { "$ref": "#/$defs/ComparedReading" },
-        "regular": { "$ref": "#/$defs/ComparedReading" },
-        "comparable": { "type": "boolean" },
-        "reason": { "anyOf": [{ "enum": ["", "no_readings", "no_direct_reading", "no_regular_reading", "multiple_connections"] }, { "type": "string" }] }
-      }
-    },
     "ActionHead": {
       "type": "object",
       "required": ["id", "type", "generation"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
-        "type": { "anyOf": [{ "enum": ["enroll", "refresh_capability", "replan", "stop_direct_only", "regular_sample", "reopen_plans"] }, { "type": "string" }] },
+        "type": { "anyOf": [{ "enum": ["enroll", "refresh_capability", "replan", "stop_direct_only", "reopen_plans"] }, { "type": "string" }] },
         "generation": { "type": "integer", "minimum": 0 }
       }
     },
@@ -168,23 +132,6 @@
         }
       ]
     },
-    "RegularSampleAction": {
-      "allOf": [
-        { "$ref": "#/$defs/ActionHead" },
-        {
-          "type": "object",
-          "required": ["type", "sample_id", "plan_id", "max_bytes", "max_ms", "require_http11"],
-          "properties": {
-            "type": { "const": "regular_sample" },
-            "sample_id": { "type": "string", "minLength": 1 },
-            "plan_id": { "type": "string", "minLength": 1 },
-            "max_bytes": { "type": "integer", "minimum": 1 },
-            "max_ms": { "type": "integer", "minimum": 1 },
-            "require_http11": { "type": "boolean" }
-          }
-        }
-      ]
-    },
     "ReopenPlansAction": {
       "allOf": [
         { "$ref": "#/$defs/ActionHead" },
@@ -205,7 +152,6 @@
         { "if": { "properties": { "type": { "const": "refresh_capability" } } }, "then": { "$ref": "#/$defs/RefreshCapabilityAction" } },
         { "if": { "properties": { "type": { "const": "replan" } } }, "then": { "$ref": "#/$defs/ReplanAction" } },
         { "if": { "properties": { "type": { "const": "stop_direct_only" } } }, "then": { "$ref": "#/$defs/StopDirectOnlyAction" } },
-        { "if": { "properties": { "type": { "const": "regular_sample" } } }, "then": { "$ref": "#/$defs/RegularSampleAction" } },
         { "if": { "properties": { "type": { "const": "reopen_plans" } } }, "then": { "$ref": "#/$defs/ReopenPlansAction" } }
       ]
     },
@@ -220,9 +166,12 @@
         "advice_reason": { "$ref": "#/$defs/AdviceReason" },
         "facts": {
           "type": "array",
-          "items": { "anyOf": [{ "enum": ["udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied"] }, { "type": "string" }] }
+          "items": { "anyOf": [{ "enum": ["udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied", "engine_failed", "coordination_failed"] }, { "type": "string" }] }
         },
         "low_power": { "type": "boolean" },
+        "offered": { "type": "boolean" },
+        "refusal": { "$ref": "#/$defs/AdviceReason" },
+        "enrolled": { "type": "boolean" },
         "actions": { "type": "array", "items": { "$ref": "#/$defs/Action" } }
       }
     },
@@ -233,6 +182,7 @@
         "low_power": { "type": "boolean" },
         "foreground": { "type": "boolean" },
         "route_epoch": { "type": "integer" },
+        "network_cost": { "type": "string" },
         "interfaces": {
           "type": "array",
           "items": {

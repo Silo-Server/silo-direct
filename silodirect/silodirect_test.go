@@ -69,17 +69,21 @@ type fakeCore struct {
 	staged      []*fakeStaged
 	failedOpens [][2]string
 	closed      []device.RouteRef
-	readings    []device.Reading
-	sampleFails []string
-	sampleErr   error
 	status      device.Status
 	waitErr     error
 }
 
 func (f *fakeCore) SetHost(h device.Host) error { f.hosts = append(f.hosts, h); return f.hostErr }
-func (f *fakeCore) SetStrict(s bool)            { f.strict = append(f.strict, s) }
-func (f *fakeCore) SetLocalRoute(bool)          {}
-func (f *fakeCore) SetBackgroundMedia(b bool)   { f.background = append(f.background, b) }
+func (f *fakeCore) RefreshHost(h device.Host) error {
+	f.hosts = append(f.hosts, h)
+	return f.hostErr
+}
+func (f *fakeCore) SetStrict(s bool)                { f.strict = append(f.strict, s) }
+func (f *fakeCore) SetLocalRoute(bool)              {}
+func (f *fakeCore) SetBackgroundActive(b bool)      { f.background = append(f.background, b) }
+func (f *fakeCore) SetKeepWarm(bool)                {}
+func (f *fakeCore) RetryEnrollment()                {}
+func (f *fakeCore) AwaitPath(context.Context) error { return nil }
 func (f *fakeCore) SetCredential(id string, h http.Header, _ time.Time) error {
 	f.credID = id
 	f.credentials = append(f.credentials, h)
@@ -202,16 +206,7 @@ func (f *fakeCore) DismissAction(actionID, routeID string) error {
 	f.dismissed = append(f.dismissed, [2]string{actionID, routeID})
 	return f.dismissErr
 }
-func (f *fakeCore) RecordReading(r device.Reading) error {
-	f.readings = append(f.readings, r)
-	return nil
-}
-func (f *fakeCore) FailSample(id string) error {
-	f.sampleFails = append(f.sampleFails, id)
-	return f.sampleErr
-}
-func (f *fakeCore) Comparison() device.Comparison { return device.Comparison{} }
-func (f *fakeCore) Status() device.Status         { return f.status }
+func (f *fakeCore) Status() device.Status { return f.status }
 func (f *fakeCore) WaitChange(ctx context.Context, after int64) (int64, error) {
 	if f.waitErr != nil {
 		return 0, f.waitErr
@@ -250,10 +245,10 @@ func idleStatus() device.Status {
 func newTestClient(t *testing.T) (*Client, *fakeCore) {
 	t.Helper()
 	f := &fakeCore{status: idleStatus()}
-	return newClient(f, testBase(t), testDevice), f
+	return newClient(f, testBase(t), testDevice, &ticketCache{}), f
 }
 
-// check validates js against one definition of contract/v1.schema.json.
+// check validates js against one definition of contract/v2.schema.json.
 func check(t *testing.T, def string, js []byte) {
 	t.Helper()
 	if err := schemaAccepts(t, def, string(js)); err != nil {
@@ -261,10 +256,10 @@ func check(t *testing.T, def string, js []byte) {
 	}
 }
 
-// schemaAccepts returns why js does not match one definition of contract/v1.schema.json, or nil.
+// schemaAccepts returns why js does not match one definition of contract/v2.schema.json, or nil.
 func schemaAccepts(t *testing.T, def string, js string) error {
 	t.Helper()
-	raw, err := os.ReadFile("../contract/v1.schema.json")
+	raw, err := os.ReadFile("../contract/v2.schema.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,19 +294,21 @@ func allActions() []device.Action {
 		{Kind: device.ActionRefused, ID: "a2", Generation: 3, Op: "register", Status: 409},
 		{Kind: device.ActionFallback, ID: "a3", Generation: 4, RouteID: "plan:p1", Reason: "path_lost", RequireHTTP11: true},
 		{Kind: device.ActionStop, ID: "a4", Generation: 4, RouteID: "plan:p2", Reason: "no_path"},
-		{Kind: device.ActionSample, ID: "a5", Generation: 5, RouteID: "plan:p3", SampleID: "s1", MaxBytes: 1 << 20, MaxMs: 3000, RequireHTTP11: true},
-		{Kind: device.ActionReopen, ID: "a6", Generation: 5, RouteIDs: []string{"plan:p1", "plan:p4"}},
+		{Kind: device.ActionReopen, ID: "a5", Generation: 5, RouteIDs: []string{"plan:p1", "plan:p4"}},
 	}
 }
 
 func TestStatusEncodingMatchesTheSchema(t *testing.T) {
 	c, f := newTestClient(t)
-	f.status = device.Status{Generation: 5, Engine: "active", Path: "direct", Advice: "regular", AdviceReason: "no_credential", Facts: []string{"udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied"}, Actions: allActions()}
+	f.status = device.Status{Generation: 5, Engine: "active", Path: "direct", Advice: "regular", AdviceReason: "no_credential", Offered: true, Refusal: "device_limit", Enrolled: true, Facts: []string{"udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied"}, Actions: allActions()}
 	c.SetConnectionPath("direct_only")
 	out := c.Status()
 	check(t, "Status", []byte(out))
 	var got struct {
 		AdviceReason string `json:"advice_reason"`
+		Offered      bool
+		Refusal      string
+		Enrolled     bool
 		Actions      []map[string]any
 	}
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
@@ -320,7 +317,10 @@ func TestStatusEncodingMatchesTheSchema(t *testing.T) {
 	if got.AdviceReason != "not_enrolled" {
 		t.Errorf("advice_reason is %q, want not_enrolled", got.AdviceReason)
 	}
-	wantTypes := []string{"enroll", "refresh_capability", "replan", "stop_direct_only", "regular_sample", "reopen_plans"}
+	if !got.Offered || got.Refusal != "device_limit" || !got.Enrolled {
+		t.Errorf("offered %v refusal %q enrolled %v, want true, device_limit and true", got.Offered, got.Refusal, got.Enrolled)
+	}
+	wantTypes := []string{"enroll", "refresh_capability", "replan", "stop_direct_only", "reopen_plans"}
 	for i, a := range got.Actions {
 		if a["type"] != wantTypes[i] {
 			t.Errorf("action %d has type %v, want %s", i, a["type"], wantTypes[i])
@@ -330,8 +330,8 @@ func TestStatusEncodingMatchesTheSchema(t *testing.T) {
 	if enroll["enroll_id"] != "r1" || enroll["reason"] != "connection_path_changed" || enroll["connection_path"] != "direct_only" || enroll["node_key"] != nodeKeyText {
 		t.Errorf("the enroll action is %v", enroll)
 	}
-	if got.Actions[2]["media_transport"] != "regular" || got.Actions[2]["plan_id"] != "plan:p1" || got.Actions[4]["plan_id"] != "plan:p3" {
-		t.Errorf("the replan or sample action is wrong: %v %v", got.Actions[2], got.Actions[4])
+	if got.Actions[2]["media_transport"] != "regular" || got.Actions[2]["plan_id"] != "plan:p1" {
+		t.Errorf("the replan action is wrong: %v", got.Actions[2])
 	}
 }
 
@@ -340,7 +340,7 @@ func TestAdviceAndCredentialReasonsAreRenamed(t *testing.T) {
 		"no_credential": "not_enrolled", "host_unavailable": "capability_unavailable",
 		"device_limit": "device_limit", "local_route": "local_route",
 		"udp_blocked": "udp_blocked", "udp_slow": "udp_slow", "direct_unavailable": "direct_unavailable",
-		"path_unconfirmed": "path_unconfirmed", "": "",
+		"path_unconfirmed": "path_unconfirmed", "path_not_found": "path_not_found", "": "",
 	}
 	for in, want := range cases {
 		c, f := newTestClient(t)
@@ -378,33 +378,12 @@ func TestFactsAndActionsAreArraysNeverNull(t *testing.T) {
 	}
 }
 
-func TestComparisonAndReadingRoundTripThroughTheSchema(t *testing.T) {
-	c, f := newTestClient(t)
-	in := `{"class":"direct","kbps":42000,"bytes":1048576,"ms":200,"started_unix_ms":1700000000000,"lanes":2,"source":"quick","protocol":"h3","lower_bound":false,"sample_id":""}`
-	check(t, "Reading", []byte(in))
-	if err := c.RecordReading(in); err != nil {
-		t.Fatal(err)
-	}
-	want := device.Reading{Direct: true, Kbps: 42000, Bytes: 1048576, Ms: 200, StartedUnixMs: 1700000000000, Lanes: 2, Source: "quick", Protocol: "h3"}
-	if len(f.readings) != 1 || f.readings[0] != want {
-		t.Errorf("the core got %+v, want %+v", f.readings, want)
-	}
-	check(t, "Comparison", []byte(c.SpeedComparison()))
-	out := encodeComparison(device.Comparison{Direct: &device.ComparedReading{Reading: want, AgeS: 7}, Reason: "one_side"})
-	check(t, "Comparison", out)
-	for _, bad := range []string{`{"class":"relay"}`, `[]`, `{`} {
-		if err := c.RecordReading(bad); errCode(err) != "invalid_argument" {
-			t.Errorf("reading %q: error %v, want invalid_argument", bad, err)
-		}
-	}
-}
-
 func capabilityDoc(t *testing.T, edit func(d map[string]any)) string {
 	t.Helper()
 	d := map[string]any{
 		"state": "available", "allowed": true, "protocol_revision": protocol.Revision,
 		"coordination_url": "/api/v2/direct/coordination", "tls_pin": testPin, "stun_servers": []string{"stun.example.com:3478"},
-		"quiet_idle": true, "ack_decimation": true, "receive_window_mib": 8,
+		"speed_test_url": "/api/v2/playback/speed-test", "ack_decimation": true, "receive_window_mib": 8,
 		"hosts": []map[string]any{{"host_id": "api", "state": "available", "node_key": nodeKeyText}},
 	}
 	if edit != nil {
@@ -430,10 +409,18 @@ func TestCapabilityDocumentBecomesTheHost(t *testing.T) {
 	want := device.Host{
 		Available: true, Origin: "https://example.com", CoordinationURL: "https://example.com/api/v2/direct/coordination",
 		NodeKey: key, TLSPin: testPin, STUNServers: []string{"stun.example.com:3478"}, ACKDecimation: &yes, ReceiveWindowMiB: 8,
-		Quiet: true, StopOn: []int{409},
+		SpeedTestURL: "https://example.com/api/v2/playback/speed-test", StopOn: []int{409},
 	}
 	if len(f.hosts) != 1 || !reflect.DeepEqual(f.hosts[0], want) {
 		t.Errorf("SetHost got %+v, want one %+v", f.hosts, want)
+	}
+	// A server with no speed test names no URL, and its host is used as before.
+	if err := c.SetCapability(capabilityDoc(t, func(d map[string]any) { delete(d, "speed_test_url") })); err != nil {
+		t.Fatal(err)
+	}
+	want.SpeedTestURL = ""
+	if len(f.hosts) != 2 || !reflect.DeepEqual(f.hosts[1], want) {
+		t.Errorf("SetHost got %+v, want %+v after a document with no speed test URL", f.hosts, want)
 	}
 }
 
@@ -458,7 +445,7 @@ func TestADocumentThatSaysNoDirectLeavesNoHost(t *testing.T) {
 	}
 	// An http base URL never enrolls (rule 8).
 	f := &fakeCore{}
-	c := newClient(f, &url.URL{Scheme: "http", Host: "example.com"}, testDevice)
+	c := newClient(f, &url.URL{Scheme: "http", Host: "example.com"}, testDevice, &ticketCache{})
 	if err := c.SetCapability(capabilityDoc(t, nil)); err != nil || len(f.hosts) != 1 || f.hosts[0].Available {
 		t.Errorf("an http base gave %v and hosts %+v, want the zero host", err, f.hosts)
 	}
@@ -496,6 +483,24 @@ func TestAnUnusableDocumentFailsClosedWithInvalidArgument(t *testing.T) {
 
 func TestSetTicketCarriesTheSigningHeaderAndNoMore(t *testing.T) {
 	c, f := newTestClient(t)
+	// checkSigns runs the hook that signs a speed check on the regular path: it adds the ticket want and no other header,
+	// or, with want empty, fails and adds nothing.
+	checkSigns := func(when, want string) {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodGet, "https://example.com/speed-test/ping", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.tickets.authorize(r)
+		wantHeader := http.Header{}
+		if want != "" {
+			wantHeader = http.Header{"Silo-Signaling-Ticket": {want}}
+		}
+		if (err == nil) != (want != "") || !reflect.DeepEqual(r.Header, wantHeader) {
+			t.Errorf("%s: the hook gave %v and header %v, want the ticket %q", when, err, r.Header, want)
+		}
+	}
+	checkSigns("before enrollment", "")
 	if err := c.SetTicket("r1", "TICKET", time.Now().Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
@@ -505,10 +510,26 @@ func TestSetTicketCarriesTheSigningHeaderAndNoMore(t *testing.T) {
 	if err := c.SetTicket("r1", "", 0); errCode(err) != "invalid_argument" {
 		t.Errorf("an empty ticket gave %v, want invalid_argument", err)
 	}
+	checkSigns("after a ticket", "TICKET")
 	f.credErr = device.ErrStale
 	if err := c.SetTicket("r0", "T", 0); errCode(err) != "stale" {
 		t.Errorf("a superseded request gave %v, want stale", err)
 	}
+	checkSigns("after a refused ticket", "TICKET")
+	f.credErr = nil
+	if err := c.SetTicket("r2", "NEXT", time.Now().Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	checkSigns("after a newer ticket", "NEXT")
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkSigns("after Close", "")
+	given := len(f.credentials)
+	if err := c.SetTicket("r3", "LATE", time.Now().Add(time.Hour).UnixMilli()); errCode(err) != "closed" || len(f.credentials) != given {
+		t.Errorf("a ticket after Close gave %v and %d core calls, want closed and %d", err, len(f.credentials), given)
+	}
+	checkSigns("after a ticket that came too late", "")
 }
 
 func TestEnrollFailedMapsEveryCode(t *testing.T) {
@@ -805,10 +826,10 @@ func TestCancelledCode(t *testing.T) {
 	}
 }
 
-// schemaDefs returns the $defs of contract/v1.schema.json as decoded JSON.
+// schemaDefs returns the $defs of contract/v2.schema.json as decoded JSON.
 func schemaDefs(t *testing.T) map[string]any {
 	t.Helper()
-	raw, err := os.ReadFile("../contract/v1.schema.json")
+	raw, err := os.ReadFile("../contract/v2.schema.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -873,15 +894,14 @@ func TestEmittedValuesAreTheSchemasKnownValues(t *testing.T) {
 	}{
 		{"engine", []string{"Status", "properties", "engine"}, []string{"off", "starting", "active"}},
 		{"path", []string{"Status", "properties", "path"}, []string{"local", "direct", "regular"}},
-		{"advice_reason", []string{"Status", "properties", "advice_reason"}, []string{"", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "session_expired", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed"}},
-		{"transport advice reason", []string{"TransportAdvice", "properties", "reason"}, []string{"", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "session_expired", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed"}},
-		{"facts", []string{"Status", "properties", "facts", "items"}, []string{"udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied"}},
-		{"action type", []string{"ActionHead", "properties", "type"}, []string{"enroll", "refresh_capability", "replan", "stop_direct_only", "regular_sample", "reopen_plans"}},
+		{"advice_reason", []string{"Status", "properties", "advice_reason"}, []string{"", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "session_expired", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed", "path_not_found"}},
+		{"transport advice reason", []string{"TransportAdvice", "properties", "reason"}, []string{"", "local_route", "not_enrolled", "capability_unavailable", "device_limit", "session_expired", "udp_blocked", "udp_slow", "direct_unavailable", "path_unconfirmed", "path_not_found"}},
+		{"facts", []string{"Status", "properties", "facts", "items"}, []string{"udp_blocked", "udp_slow", "direct_unavailable", "local_network_denied", "engine_failed", "coordination_failed"}},
+		{"action type", []string{"ActionHead", "properties", "type"}, []string{"enroll", "refresh_capability", "replan", "stop_direct_only", "reopen_plans"}},
 		{"refresh operation", []string{"RefreshCapabilityAction", "allOf", "1", "properties", "operation"}, []string{"register", "netmap", "signal"}},
 		{"stop reason", []string{"StopDirectOnlyAction", "allOf", "1", "properties", "reason"}, []string{"path_lost", "direct_unavailable", "no_path", "udp_slow"}},
 		{"enroll reason", []string{"EnrollAction", "allOf", "1", "properties", "reason"}, []string{"missing", "renew", "invalid_token", "connection_path_changed", "key_rotated"}},
 		{"replan reason", []string{"ReplanAction", "allOf", "1", "properties", "reason"}, []string{"path_lost", "direct_unavailable", "no_path", "udp_slow"}},
-		{"comparison reason", []string{"Comparison", "properties", "reason"}, []string{"", "no_readings", "no_direct_reading", "no_regular_reading", "multiple_connections"}},
 	}
 	for _, tc := range cases {
 		got := knownValues(t, tc.path...)
@@ -931,21 +951,10 @@ func TestActionPayloads(t *testing.T) {
 	}
 }
 
-func TestSampleFailed(t *testing.T) {
+func TestBackgroundActive(t *testing.T) {
 	c, f := newTestClient(t)
-	if err := c.SampleFailed("s1"); err != nil || !reflect.DeepEqual(f.sampleFails, []string{"s1"}) {
-		t.Errorf("SampleFailed gave %v and the core got %v, want nil and [s1]", err, f.sampleFails)
-	}
-	f.sampleErr = device.ErrStale
-	if err := c.SampleFailed("s1"); errCode(err) != "stale" {
-		t.Errorf("a sample that is gone gave %v, want stale", err)
-	}
-}
-
-func TestBackgroundMedia(t *testing.T) {
-	c, f := newTestClient(t)
-	c.SetBackgroundMedia(true)
-	c.SetBackgroundMedia(false)
+	c.SetBackgroundActive(true)
+	c.SetBackgroundActive(false)
 	if !reflect.DeepEqual(f.background, []bool{true, false}) {
 		t.Errorf("the core got background claims %v, want [true false]", f.background)
 	}

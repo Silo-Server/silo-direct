@@ -1,6 +1,6 @@
 import Foundation
 
-// The typed form of the JSON shapes in contract/v1.schema.json. Each decoder reads the fields the schema names and ignores
+// The typed form of the JSON shapes in contract/v2.schema.json. Each decoder reads the fields the schema names and ignores
 // the rest, so a field that a later contract version adds changes nothing here.
 
 /// A connection path setting of the device.
@@ -57,6 +57,7 @@ public struct AdviceReason: RawRepresentable, Hashable, Sendable {
     public static let udpSlow = AdviceReason(rawValue: "udp_slow")
     public static let directUnavailable = AdviceReason(rawValue: "direct_unavailable")
     public static let pathUnconfirmed = AdviceReason(rawValue: "path_unconfirmed")
+    public static let pathNotFound = AdviceReason(rawValue: "path_not_found")
 }
 
 /// The answer of `mediaTransport()`: what to send in a start body, and whether to send a start at all.
@@ -156,88 +157,6 @@ extension ProbeRoute: CustomStringConvertible, CustomDebugStringConvertible, Cus
     public var customMirror: Mirror { Mirror(self, children: [:], displayStyle: .struct) }
 }
 
-/// A finished speed reading. `transport` is the JSON field `class`.
-public struct Reading: Sendable, Equatable {
-    public enum Transport: String, Codable, Sendable { case direct, regular }
-    public enum Source: String, Codable, Sendable { case manual, quick, sample }
-    public enum HTTPProtocol: String, Codable, Sendable { case h1, h2, h3 }
-
-    public var transport: Transport
-    public var kbps: Int64
-    public var bytes: Int64
-    public var ms: Int64
-    public var startedUnixMs: Int64
-    public var lanes: Int
-    public var source: Source
-    public var httpProtocol: HTTPProtocol
-    public var lowerBound: Bool
-    /// The `regularSample` action's sample ID when `source` is `.sample`, else empty.
-    public var sampleID: String
-
-    public init(transport: Transport, kbps: Int64, bytes: Int64, ms: Int64, startedUnixMs: Int64, lanes: Int, source: Source, httpProtocol: HTTPProtocol, lowerBound: Bool, sampleID: String = "") {
-        self.transport = transport
-        self.kbps = kbps
-        self.bytes = bytes
-        self.ms = ms
-        self.startedUnixMs = startedUnixMs
-        self.lanes = lanes
-        self.source = source
-        self.httpProtocol = httpProtocol
-        self.lowerBound = lowerBound
-        self.sampleID = sampleID
-    }
-}
-
-extension Reading: Codable {
-    private enum Key: String, CodingKey {
-        case transport = "class", kbps, bytes, ms, startedUnixMs = "started_unix_ms", lanes, source, httpProtocol = "protocol", lowerBound = "lower_bound", sampleID = "sample_id"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: Key.self)
-        self.init(
-            transport: try c.decode(Transport.self, forKey: .transport),
-            kbps: try c.decode(Int64.self, forKey: .kbps),
-            bytes: try c.decode(Int64.self, forKey: .bytes),
-            ms: try c.decode(Int64.self, forKey: .ms),
-            startedUnixMs: try c.decode(Int64.self, forKey: .startedUnixMs),
-            lanes: try c.decode(Int.self, forKey: .lanes),
-            source: try c.decode(Source.self, forKey: .source),
-            httpProtocol: try c.decode(HTTPProtocol.self, forKey: .httpProtocol),
-            lowerBound: try c.decode(Bool.self, forKey: .lowerBound),
-            sampleID: try c.decodeIfPresent(String.self, forKey: .sampleID) ?? ""
-        )
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: Key.self)
-        try c.encode(transport, forKey: .transport)
-        try c.encode(kbps, forKey: .kbps)
-        try c.encode(bytes, forKey: .bytes)
-        try c.encode(ms, forKey: .ms)
-        try c.encode(startedUnixMs, forKey: .startedUnixMs)
-        try c.encode(lanes, forKey: .lanes)
-        try c.encode(source, forKey: .source)
-        try c.encode(httpProtocol, forKey: .httpProtocol)
-        try c.encode(lowerBound, forKey: .lowerBound)
-        try c.encode(sampleID, forKey: .sampleID)
-    }
-}
-
-/// A reading with its age.
-public struct ComparedReading: Sendable, Equatable {
-    public let reading: Reading
-    public let ageSeconds: Int64
-}
-
-/// The direct and regular readings side by side. A reading is nil when none is held.
-public struct Comparison: Sendable, Equatable {
-    public let direct: ComparedReading?
-    public let regular: ComparedReading?
-    public let comparable: Bool
-    public let reason: String
-}
-
 /// Something the client needs the app to do. It stays in `Status.actions` until the call that answers it. Each case carries one
 /// struct, so a field a later bundle adds breaks no pattern match.
 public enum Action: Sendable, Equatable {
@@ -245,7 +164,6 @@ public enum Action: Sendable, Equatable {
     case refreshCapability(RefreshCapability)
     case replan(Replan)
     case stopDirectOnly(StopDirectOnly)
-    case regularSample(RegularSample)
     case reopenPlans(ReopenPlans)
     /// An action type that a later contract version adds. Skip it.
     case unknown(UnknownAction)
@@ -256,7 +174,6 @@ public enum Action: Sendable, Equatable {
         case .refreshCapability(let a): return a.id
         case .replan(let a): return a.id
         case .stopDirectOnly(let a): return a.id
-        case .regularSample(let a): return a.id
         case .reopenPlans(let a): return a.id
         case .unknown(let a): return a.id
         }
@@ -277,7 +194,7 @@ public struct Enroll: Sendable, Equatable {
     public let connectionPath: ConnectionPath
 }
 
-/// Fetch the capability document again and call `setCapability`.
+/// Fetch the capability document again and call `refreshCapability`.
 public struct RefreshCapability: Sendable, Equatable {
     public let id: String
     public let generation: Int64
@@ -306,17 +223,6 @@ public struct StopDirectOnly: Sendable, Equatable {
     public let reason: FailureReason
 }
 
-/// Fetch a short regular sample of `planID`, then `recordReading` it with `sampleID`.
-public struct RegularSample: Sendable, Equatable {
-    public let id: String
-    public let generation: Int64
-    public let sampleID: String
-    public let planID: String
-    public let maxBytes: Int64
-    public let maxMs: Int64
-    public let requireHTTP11: Bool
-}
-
 /// The loopback port changed: call `openPlan` again for each of `planIDs` and restart those plans.
 public struct ReopenPlans: Sendable, Equatable {
     public let id: String
@@ -335,7 +241,7 @@ public struct UnknownAction: Sendable, Equatable {
 public struct Status: Sendable, Equatable {
     public let generation: Int64
     public let engine: EngineState
-    /// What the bundle can reach now. `advice` is what a start would get now, with no wait; they differ under low power,
+    /// What the bundle can reach now. `advice` is what a start would get now, with no wait; they can differ under
     /// `udp_slow`, `direct_unavailable` and a refusal.
     public let path: PathLabel
     /// The `media_transport` for the next start.
@@ -346,11 +252,20 @@ public struct Status: Sendable, Equatable {
     public let facts: [Fact]
     public let lowPower: Bool
     public let actions: [Action]
+    /// Whether the capability document the client holds makes Direct available, whatever the Local route or a refusal says. For
+    /// the app's UI and logs.
+    public let offered: Bool
+    /// The enrollment refusal the client holds (`device_limit`, `capability_unavailable` or `session_expired`), or empty. Show the
+    /// device limit from it: `adviceReason` says `local_route` while the Local route is active.
+    public let refusal: AdviceReason
+    /// Whether the client holds a ticket that counts now. For the app's UI and logs.
+    public let enrolled: Bool
 
     /// This status without its `enroll` actions: the actions an app must not see while the node key they name is not stored.
     func withoutEnroll() -> Status {
         Status(generation: generation, engine: engine, path: path, advice: advice, adviceReason: adviceReason, facts: facts, lowPower: lowPower,
-               actions: actions.filter { if case .enroll = $0 { return false } else { return true } })
+               actions: actions.filter { if case .enroll = $0 { return false } else { return true } },
+               offered: offered, refusal: refusal, enrolled: enrolled)
     }
 }
 
@@ -390,8 +305,6 @@ extension Action: Decodable {
             self = .replan(Replan(id: id, generation: generation, planID: try string("plan_id"), mediaTransport: try closed(MediaTransport.self, "media_transport"), requireHTTP11: try bool("require_http11"), reason: FailureReason(rawValue: try string("reason"))))
         case "stop_direct_only":
             self = .stopDirectOnly(StopDirectOnly(id: id, generation: generation, planID: try string("plan_id"), reason: FailureReason(rawValue: try string("reason"))))
-        case "regular_sample":
-            self = .regularSample(RegularSample(id: id, generation: generation, sampleID: try string("sample_id"), planID: try string("plan_id"), maxBytes: try int("max_bytes"), maxMs: try int("max_ms"), requireHTTP11: try bool("require_http11")))
         case "reopen_plans":
             self = .reopenPlans(ReopenPlans(id: id, generation: generation, planIDs: try c.decode([String].self, forKey: AnyKey("plan_ids"))))
         default:
@@ -415,25 +328,10 @@ extension Status: Decodable {
             adviceReason: AdviceReason(rawValue: try c.decodeIfPresent(String.self, forKey: AnyKey("advice_reason")) ?? ""),
             facts: (try c.decodeIfPresent([String].self, forKey: AnyKey("facts")) ?? []).map(Fact.init(rawValue:)),
             lowPower: try c.decodeIfPresent(Bool.self, forKey: AnyKey("low_power")) ?? false,
-            actions: try c.decodeIfPresent([Action].self, forKey: AnyKey("actions")) ?? []
-        )
-    }
-}
-
-extension Comparison: Decodable {
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: AnyKey.self)
-        func compared(_ key: String) throws -> ComparedReading? {
-            guard c.contains(AnyKey(key)) else { return nil }
-            let reading = try c.decode(Reading.self, forKey: AnyKey(key))
-            let age = try c.nestedContainer(keyedBy: AnyKey.self, forKey: AnyKey(key)).decodeIfPresent(Int64.self, forKey: AnyKey("age_s")) ?? 0
-            return ComparedReading(reading: reading, ageSeconds: age)
-        }
-        self.init(
-            direct: try compared("direct"),
-            regular: try compared("regular"),
-            comparable: try c.decode(Bool.self, forKey: AnyKey("comparable")),
-            reason: try c.decodeIfPresent(String.self, forKey: AnyKey("reason")) ?? ""
+            actions: try c.decodeIfPresent([Action].self, forKey: AnyKey("actions")) ?? [],
+            offered: try c.decodeIfPresent(Bool.self, forKey: AnyKey("offered")) ?? false,
+            refusal: AdviceReason(rawValue: try c.decodeIfPresent(String.self, forKey: AnyKey("refusal")) ?? ""),
+            enrolled: try c.decodeIfPresent(Bool.self, forKey: AnyKey("enrolled")) ?? false
         )
     }
 }

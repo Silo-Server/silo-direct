@@ -3,7 +3,7 @@ package org.siloserver.direct
 import org.json.JSONArray
 import org.json.JSONObject
 
-// The typed form of the JSON shapes in contract/v1.schema.json. Each parser reads the fields the schema names and
+// The typed form of the JSON shapes in contract/v2.schema.json. Each parser reads the fields the schema names and
 // ignores the rest, so a field that a later contract version adds changes nothing here.
 
 // The sets below grow: a later bundle can add a value. Each is an inline value over its wire text, so an app that branches on
@@ -44,6 +44,7 @@ value class AdviceReason(val wire: String) {
         val UDP_SLOW = AdviceReason("udp_slow")
         val DIRECT_UNAVAILABLE = AdviceReason("direct_unavailable")
         val PATH_UNCONFIRMED = AdviceReason("path_unconfirmed")
+        val PATH_NOT_FOUND = AdviceReason("path_not_found")
     }
 }
 
@@ -98,68 +99,6 @@ data class ProbeRoute internal constructor(val url: String) {
     override fun toString(): String = "ProbeRoute([redacted])"
 }
 
-/** A finished speed reading, as the app records it. [transport] is the JSON field `class`. */
-data class Reading(
-    val transport: Transport,
-    val kbps: Long,
-    val bytes: Long,
-    val ms: Long,
-    val startedUnixMs: Long,
-    val lanes: Int,
-    val source: Source,
-    val protocol: HttpProtocol,
-    val lowerBound: Boolean,
-    /** The `regular_sample` action's sample ID when [source] is [Source.SAMPLE], else empty. */
-    val sampleId: String = "",
-) {
-    enum class Transport(internal val wire: String) { DIRECT("direct"), REGULAR("regular") }
-
-    enum class Source(internal val wire: String) { MANUAL("manual"), QUICK("quick"), SAMPLE("sample") }
-
-    enum class HttpProtocol(internal val wire: String) { H1("h1"), H2("h2"), H3("h3") }
-
-    internal fun toJson(): String = JSONObject()
-        .put("class", transport.wire)
-        .put("kbps", kbps)
-        .put("bytes", bytes)
-        .put("ms", ms)
-        .put("started_unix_ms", startedUnixMs)
-        .put("lanes", lanes)
-        .put("source", source.wire)
-        .put("protocol", protocol.wire)
-        .put("lower_bound", lowerBound)
-        .put("sample_id", sampleId)
-        .toString()
-
-    internal companion object {
-        fun from(o: JSONObject) = Reading(
-            transport = enumOf(o.getString("class")) { it.wire },
-            kbps = o.getLong("kbps"),
-            bytes = o.getLong("bytes"),
-            ms = o.getLong("ms"),
-            startedUnixMs = o.getLong("started_unix_ms"),
-            lanes = o.getInt("lanes"),
-            source = enumOf(o.getString("source")) { it.wire },
-            protocol = enumOf(o.getString("protocol")) { it.wire },
-            lowerBound = o.getBoolean("lower_bound"),
-            sampleId = o.optString("sample_id", ""),
-        )
-    }
-}
-
-/** A reading with its age. */
-@ConsistentCopyVisibility
-data class ComparedReading internal constructor(val reading: Reading, val ageSeconds: Long)
-
-/** The direct and regular readings side by side. A reading is null when none is held. */
-@ConsistentCopyVisibility
-data class Comparison internal constructor(
-    val direct: ComparedReading?,
-    val regular: ComparedReading?,
-    val comparable: Boolean,
-    val reason: String,
-)
-
 /**
  * Something the client needs the app to do. It stays in [Status.actions] until the call that answers it. Only the client makes
  * an action, so a field a later bundle adds breaks no app.
@@ -181,7 +120,7 @@ sealed interface Action {
         val connectionPath: ConnectionPath,
     ) : Action
 
-    /** Fetch the capability document again and call `setCapability`. */
+    /** Fetch the capability document again and call `refreshCapability`. */
     @ConsistentCopyVisibility
     data class RefreshCapability internal constructor(
         override val id: String,
@@ -213,18 +152,6 @@ sealed interface Action {
         val reason: FailureReason,
     ) : Action
 
-    /** Fetch a short regular sample of [planId], then `recordReading` it with [sampleId]. */
-    @ConsistentCopyVisibility
-    data class RegularSample internal constructor(
-        override val id: String,
-        override val generation: Long,
-        val sampleId: String,
-        val planId: String,
-        val maxBytes: Long,
-        val maxMs: Long,
-        val requireHttp11: Boolean,
-    ) : Action
-
     /** The loopback port changed: call `openPlan` again for each of [planIds] and restart those plans. */
     @ConsistentCopyVisibility
     data class ReopenPlans internal constructor(override val id: String, override val generation: Long, val planIds: List<String>) : Action
@@ -254,7 +181,7 @@ data class Status internal constructor(
     val generation: Long,
     val engine: EngineState,
     /**
-     * What the bundle can reach now. [advice] is what a start would get now, with no wait; they differ under low power,
+     * What the bundle can reach now. [advice] is what a start would get now, with no wait; they can differ under
      * `udp_slow`, `direct_unavailable` and a refusal.
      */
     val path: PathLabel,
@@ -266,6 +193,12 @@ data class Status internal constructor(
     val facts: List<Fact>,
     val lowPower: Boolean,
     val actions: List<Action>,
+    /** Whether the capability document the client holds makes Direct available, whatever the Local route or a refusal says. For the app's UI and logs. */
+    val offered: Boolean,
+    /** The enrollment refusal the client holds (`device_limit`, `capability_unavailable` or `session_expired`), or [AdviceReason.EMPTY]. Show the device limit from it: [adviceReason] says `local_route` while the Local route is active. */
+    val refusal: AdviceReason,
+    /** Whether the client holds a ticket that counts now. For the app's UI and logs. */
+    val enrolled: Boolean,
 ) {
     /** This status without its [Action.Enroll] actions: the actions an app must not see while the node key they name is not stored. */
     internal fun withoutEnroll(): Status = copy(actions = actions.filterNot { it is Action.Enroll })
@@ -295,13 +228,6 @@ internal fun parseTransportAdvice(json: String): TransportAdvice = decoding {
 
 internal fun parseProbeRoute(json: String): ProbeRoute = decoding { ProbeRoute(JSONObject(json).getString("url")) }
 
-internal fun parseComparison(json: String): Comparison = decoding {
-    val o = JSONObject(json)
-    fun compared(name: String): ComparedReading? =
-        o.optJSONObject(name)?.let { ComparedReading(Reading.from(it), it.optLong("age_s", 0)) }
-    Comparison(compared("direct"), compared("regular"), o.getBoolean("comparable"), o.optString("reason", ""))
-}
-
 internal fun parseStatus(json: String): Status = decoding {
     val o = JSONObject(json)
     Status(
@@ -313,6 +239,9 @@ internal fun parseStatus(json: String): Status = decoding {
         facts = o.optJSONArray("facts").strings().map { Fact(it) },
         lowPower = o.optBoolean("low_power", false),
         actions = o.optJSONArray("actions")?.let { list -> (0 until list.length()).map { parseAction(list.getJSONObject(it)) } } ?: emptyList(),
+        offered = o.optBoolean("offered", false),
+        refusal = AdviceReason(o.optString("refusal", "")),
+        enrolled = o.optBoolean("enrolled", false),
     )
 }
 
@@ -326,9 +255,6 @@ private fun parseAction(o: JSONObject): Action {
             id, generation, o.getString("plan_id"), enumOf<MediaTransport>(o.getString("media_transport")) { it.wire }, o.getBoolean("require_http11"), FailureReason(o.getString("reason")),
         )
         "stop_direct_only" -> Action.StopDirectOnly(id, generation, o.getString("plan_id"), FailureReason(o.getString("reason")))
-        "regular_sample" -> Action.RegularSample(
-            id, generation, o.getString("sample_id"), o.getString("plan_id"), o.getLong("max_bytes"), o.getLong("max_ms"), o.getBoolean("require_http11"),
-        )
         "reopen_plans" -> Action.ReopenPlans(id, generation, o.getJSONArray("plan_ids").strings())
         else -> Action.Unknown(id, generation, type)
     }

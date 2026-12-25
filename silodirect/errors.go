@@ -29,7 +29,7 @@ func (e *codeError) Error() string {
 	return string(bytes.TrimRight(buf.Bytes(), "\n"))
 }
 
-// The error codes of contract v1. A detail never holds a header value, a token or a URL query.
+// The error codes of contract v2. A detail never holds a header value, a token or a URL query.
 var (
 	errStale       = &codeError{code: "stale"}
 	errClosed      = &codeError{code: "closed"}

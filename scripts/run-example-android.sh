@@ -19,8 +19,8 @@
 # Needs what scripts/build-aar.sh and scripts/start-emulator.sh need, and Go. The steps:
 #   1. build and start the mock server (the host engine advertises 10.0.2.2, the emulator's name for this machine);
 #   2. boot the emulator;
-#   3. build the example app against REPO_DIR, with the mock's CA in its resources and the server, token and item in its
-#      build configuration (in a copy under OUT_DIR, so the checkout stays as it is);
+#   3. build the example app against REPO_DIR, with the mock's CA in its resources and the server, token, profile and item in
+#      its build configuration (in a copy under OUT_DIR, so the checkout stays as it is);
 #   4. install and launch it, wait for files/example-result.json;
 #   5. check the result and the mock's log: the plan was direct and played through the gateway, and media reached the server
 #      over the host engine's HTTP/3 server (via=direct), not the HTTPS origin.
@@ -43,6 +43,7 @@ repo=$(cd "$repo" && pwd)
 package=org.siloserver.example
 port=8443
 token=example-token
+profile=example-profile
 item=example-item
 
 mock_pid=
@@ -72,7 +73,7 @@ echo "-- build and start the mock server"
 (cd "$root" && go build -o "$out/mockserver" ./examples/mockserver)
 mkdir -p "$out/mock"
 rm -f "$out/mock/ready.json"
-"$out/mockserver" -out "$out/mock" -port "$port" -engine-port 8444 -advertise 10.0.2.2 -token "$token" -item "$item" >"$out/mock/log.txt" 2>&1 &
+"$out/mockserver" -out "$out/mock" -port "$port" -engine-port 8444 -advertise 10.0.2.2 -token "$token" -profile "$profile" -item "$item" >"$out/mock/log.txt" 2>&1 &
 mock_pid=$!
 for _ in $(seq 1 100); do
 	[[ -f $out/mock/ready.json ]] && break
@@ -106,6 +107,7 @@ cp "$out/mock/ca.pem" "$out/example/app/src/main/res/raw/mock_ca.pem"
 		-PsilodirectVersion="$version" \
 		-PexampleBaseUrl="https://10.0.2.2:$port" \
 		-PexampleToken="$token" \
+		-PexampleProfile="$profile" \
 		-PexampleItem="$item"
 )
 apk=$out/example/app/build/outputs/apk/debug/app-debug.apk

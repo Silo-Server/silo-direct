@@ -36,6 +36,7 @@ var maxFetchFailures = 50
 // implements it; a test passes a fake.
 type Facade interface {
 	SetCapability(doc string) error
+	RefreshCapability(doc string) error
 	SetConnectionPath(path string)
 	SetTicket(enrollID, ticket string, expiresAtUnixMs int64) error
 	EnrollFailed(enrollID, code string) error
@@ -46,8 +47,6 @@ type Facade interface {
 	ActivatePlan(handle string) error
 	DiscardPlan(handle string)
 	ClosePlan(handle string)
-	RecordReading(reading string) error
-	SampleFailed(sampleID string) error
 	Status() string
 	WaitChange(timeoutMs int64) (int64, error)
 	NodeKey() []byte
@@ -78,9 +77,6 @@ type actionDoc struct {
 	PlanIDs        []string `json:"plan_ids"`
 	MediaTransport string   `json:"media_transport"`
 	RequireHTTP11  bool     `json:"require_http11"`
-	SampleID       string   `json:"sample_id"`
-	MaxBytes       int64    `json:"max_bytes"`
-	MaxMs          int64    `json:"max_ms"`
 }
 
 // current is the plan the player reads from.
@@ -157,7 +153,7 @@ func runPlay(ctx context.Context, c Config, rec *recorder) (err error) {
 			_ = f.Close()
 		}
 	}()
-	if err := r.refreshCapability(ctx); err != nil {
+	if err := r.applyCapability(ctx, f.SetCapability); err != nil {
 		return err
 	}
 	f.SetConnectionPath(c.Request.ConnectionPath)
@@ -244,7 +240,7 @@ func (r *playRun) stopRead() {
 	}
 }
 
-// stopDirectOnly answers a stop_direct_only action: contract v1 says to stop playback, and the satisfying call is ClosePlan. It records the stop as
+// stopDirectOnly answers a stop_direct_only action: the contract says to stop playback, and the satisfying call is ClosePlan. It records the stop as
 // the run's error and cancels the run, which ends the play's clock and reader at once; runPlay then closes the plan.
 func (r *playRun) stopDirectOnly() {
 	r.mu.Lock()
@@ -378,13 +374,13 @@ func (r *playRun) end(closed *bool) error {
 	return err
 }
 
-// refreshCapability fetches the capability document and gives it to the facade.
-func (r *playRun) refreshCapability(ctx context.Context) error {
+// applyCapability fetches the capability document and gives it to apply, the facade's SetCapability or RefreshCapability.
+func (r *playRun) applyCapability(ctx context.Context, apply func(string) error) error {
 	doc, err := r.api.Capability(ctx)
 	if err != nil {
 		return err
 	}
-	if err := r.f.SetCapability(string(doc)); err != nil {
+	if err := apply(string(doc)); err != nil {
 		return fmt.Errorf("set capability: %s", redact.Error(err))
 	}
 	return nil
@@ -418,15 +414,13 @@ func (r *playRun) act(ctx context.Context, a actionDoc) {
 	case "enroll":
 		r.enroll(ctx, a)
 	case "refresh_capability":
-		if err := r.refreshCapability(ctx); err != nil {
+		if err := r.applyCapability(ctx, r.f.RefreshCapability); err != nil {
 			r.fail(err)
 		}
 	case "replan":
 		r.replan(a)
 	case "stop_direct_only":
 		r.stopDirectOnly()
-	case "regular_sample":
-		r.sample(ctx, a)
 	case "reopen_plans":
 		r.reopen(a.PlanIDs)
 	}
@@ -507,77 +501,6 @@ func (r *playRun) reopen(ids []string) {
 			}
 		}
 	}
-}
-
-// sample answers a regular_sample action: the reading when the app's own stack read the
-// bytes, else the facade's SampleFailed, which retires the action. Left unanswered, the
-// action stays pending.
-func (r *playRun) sample(ctx context.Context, a actionDoc) {
-	if !r.takeSample(ctx, a) {
-		_ = r.f.SampleFailed(a.SampleID)
-	}
-}
-
-// takeSample reads the bytes a regular_sample action asks for on the app's own stack and
-// gives the reading to the facade. It returns false when there is no reading to give.
-func (r *playRun) takeSample(ctx context.Context, a actionDoc) bool {
-	r.mu.Lock()
-	cur := r.cur
-	r.mu.Unlock()
-	u, err := resolveMedia(r.c.Request.Origin, cur.info.StreamURL)
-	if err != nil {
-		return false
-	}
-	sctx, cancel := context.WithTimeout(ctx, time.Duration(a.MaxMs)*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(sctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return false
-	}
-	req.Header = r.api.MediaHeaders(cur.info)
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", a.MaxBytes-1))
-	start := time.Now()
-	client := r.api.http
-	if a.RequireHTTP11 {
-		client = r.api.h1
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-		return false // an error body is not speed
-	}
-	n, _ := io.Copy(io.Discard, res.Body)
-	ms := max(time.Since(start).Milliseconds(), 1)
-	// The sample's bytes are the comparison's, not the playback's: contract v1 tells the app to take this one regular read, so a run that follows it
-	// must not show regular playback bytes.
-	r.rec.sampleBytes(n)
-	r.rec.protocol(res.Proto)
-	proto := "h2"
-	if res.ProtoMajor == 1 {
-		proto = "h1"
-	}
-	reading, _ := json.Marshal(readingJSON{
-		Class: "regular", KBPS: n * 8 / ms, Bytes: n, MS: ms, StartedUnixMS: start.UnixMilli(), Lanes: 1, Source: "sample",
-		Protocol: proto, LowerBound: sctx.Err() != nil, SampleID: a.SampleID,
-	})
-	_ = r.f.RecordReading(string(reading))
-	return true
-}
-
-type readingJSON struct {
-	Class         string `json:"class"`
-	KBPS          int64  `json:"kbps"`
-	Bytes         int64  `json:"bytes"`
-	MS            int64  `json:"ms"`
-	StartedUnixMS int64  `json:"started_unix_ms"`
-	Lanes         int    `json:"lanes"`
-	Source        string `json:"source"`
-	Protocol      string `json:"protocol"`
-	LowerBound    bool   `json:"lower_bound"`
-	SampleID      string `json:"sample_id"`
 }
 
 // errorCode returns the code of a facade error, whose text is JSON ({"code":"<code>","detail":"<detail>"}); "" when the text is not.

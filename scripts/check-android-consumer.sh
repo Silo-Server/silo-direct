@@ -14,7 +14,8 @@
 #
 # The verification metadata pins the AAR and the module file to the SHA-256 of the files the check finds in REPO or BASE
 # (Gradle verifies both and reads the POM only when there is no module file); every other dependency is trusted, so the
-# check proves those two checksums are the ones an app pins. Needs a JDK, the Android SDK (ANDROID_HOME) with platform 36
+# check proves those two checksums are the ones an app pins. It also checks that the AAR carries the notices (LICENSE and
+# THIRD_PARTY_NOTICES.txt under assets/silo-direct/) equal to the checkout's. Needs a JDK, the Android SDK (ANDROID_HOME) with platform 36
 # and build tools 36.0.0, and Gradle's distribution and plugins over the network.
 set -euo pipefail
 
@@ -61,6 +62,17 @@ aar_sha=$(sha256_of "$artifact.aar")
 module_sha=$(sha256_of "$artifact.module")
 echo "$artifact.aar $aar_sha"
 echo "$artifact.module $module_sha"
+
+# The notices an app ships with the bundle: LICENSE and THIRD_PARTY_NOTICES.txt under the AAR's assets/silo-direct/, equal to
+# the checkout's (scripts/build-aar.sh copies them), so a copy that went stale fails here.
+echo "-- the notices in the AAR"
+for notice in LICENSE THIRD_PARTY_NOTICES.txt; do
+	unzip -p "$out/fetched/$artifact.aar" "assets/silo-direct/$notice" 2>/dev/null | cmp -s - "$root/$notice" || {
+		echo "FAIL check-android-consumer: assets/silo-direct/$notice is missing from the AAR or differs from the checkout's $notice" >&2
+		exit 1
+	}
+	echo "ok assets/silo-direct/$notice equals $notice"
+done
 
 # The Android plugin and Kotlin versions of the library's own build.
 agp=$(sed -n 's/.*id("com.android.library") version "\([^"]*\)".*/\1/p' "$root/android/build.gradle.kts")
@@ -204,4 +216,4 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
 		exit 1
 	}
 done
-echo "ok check-android-consumer: an app resolves org.siloserver:direct-android:$version ($kind, $url), verifies it and packs libgojni.so for three ABIs"
+echo "ok check-android-consumer: an app resolves org.siloserver:direct-android:$version ($kind, $url), verifies it, finds the notices in its assets and packs libgojni.so for three ABIs"

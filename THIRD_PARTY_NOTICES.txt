@@ -16,7 +16,7 @@ Modules (26):
 
 - filippo.io/edwards25519@v1.2.0: BSD-3-Clause (LICENSE)
 - github.com/coder/websocket@v1.8.15: ISC (LICENSE.txt)
-- github.com/darthShadow/shunpike@v0.2.2: BSD-3-Clause (LICENSE NOTICE)
+- github.com/darthShadow/shunpike@v0.3.3-0.20261226170853-de1695da956c: BSD-3-Clause (LICENSE NOTICE)
 - github.com/fxamacker/cbor/v2@v2.9.3: MIT (LICENSE)
 - github.com/gaissmai/bart@v0.29.0: MIT (LICENSE)
 - github.com/go-json-experiment/json@v0.0.0-20260820222146-c27c302e5fc3: BSD-3-Clause (LICENSE)
@@ -25,8 +25,8 @@ Modules (26):
 - github.com/huin/goupnp@v1.3.0: BSD-2-Clause (LICENSE)
 - github.com/mdlayher/socket@v0.7.0: MIT (LICENSE.md)
 - github.com/quic-go/qpack@v0.6.0: MIT (LICENSE.md)
-- github.com/quic-go/quic-go@v0.66.0, replaced by github.com/darthShadow/quic-go@v0.66.0-shunpike.2: MIT (LICENSE)
-- github.com/tailscale/wireguard-go@v0.0.0-20261121000637-a8c4fbf26d6c: MIT (LICENSE)
+- github.com/quic-go/quic-go@v0.66.0, replaced by github.com/darthShadow/quic-go@v0.0.0-20261225150728-d0b6e09602ee: MIT (LICENSE)
+- github.com/tailscale/wireguard-go@v0.0.0-20261204003109-5d2f71d36889: MIT (LICENSE)
 - github.com/x448/float16@v0.8.4: MIT (LICENSE)
 - go4.org/mem@v0.0.0-20240501181205-ae6ca9944745: Apache-2.0 (LICENSE)
 - go4.org/netipx@v0.0.0-20260823151212-3075585bcbeb: BSD-3-Clause (LICENSE)
@@ -39,7 +39,7 @@ Modules (26):
 - golang.org/x/text@v0.44.0: BSD-3-Clause (LICENSE PATENTS)
 - golang.org/x/time@v0.16.0: BSD-3-Clause (LICENSE PATENTS)
 - gvisor.dev/gvisor@v0.0.0-20261117040555-0303b2605d5e: Apache-2.0 (LICENSE)
-- tailscale.com@v1.106.1, replaced by github.com/darthShadow/tailscale@v1.106.1-shunpike.7: BSD-3-Clause (LICENSE PATENTS)
+- tailscale.com@v1.106.7, replaced by github.com/darthShadow/tailscale@v0.0.0-20261226165144-cfed4e35ab90: BSD-3-Clause (LICENSE PATENTS)
 
 Holders named only in source file comments: 11, their comments in the last section.
 

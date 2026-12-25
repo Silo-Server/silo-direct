@@ -2,6 +2,10 @@ package conformance
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +24,24 @@ func NodeKeyString(key []byte) string {
 	var seed [32]byte
 	copy(seed[:], key)
 	return engine.NodePrivateFromBytes(seed).Public().String()
+}
+
+// PinnedTLS returns a TLS 1.3 configuration that trusts the server whose public key
+// hashes to pin, the base64 SHA-256 of its SubjectPublicKeyInfo, whatever its
+// certificate chain and hostname say. A pin that is not one, a server with no
+// certificate and a key that hashes differently fail the handshake.
+func PinnedTLS(pin string) *tls.Config {
+	want, err := base64.StdEncoding.DecodeString(pin)
+	return &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, VerifyConnection: func(cs tls.ConnectionState) error {
+		if err != nil || len(want) != sha256.Size || len(cs.PeerCertificates) == 0 {
+			return errors.New("invalid TLS pin or missing certificate")
+		}
+		got := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		if subtle.ConstantTimeCompare(got[:], want) != 1 {
+			return errors.New("TLS SPKI pin mismatch")
+		}
+		return nil
+	}}
 }
 
 // capabilityDoc is the part of the capability document the live launcher reads.
@@ -58,7 +80,7 @@ func (l LiveLauncher) Launch(ctx context.Context, c LaunchConfig) (Session, erro
 	if hostID == "" {
 		return nil, errors.New("the capability lists no available direct host")
 	}
-	policy := peer.DefaultClientPolicy()
+	policy := engine.DefaultDialPolicy()
 	if doc.ReceiveWindowMiB != nil {
 		w := uint64(*doc.ReceiveWindowMiB) << 20
 		policy.MaxStreamReceiveWindow = w
@@ -72,7 +94,7 @@ func (l LiveLauncher) Launch(ctx context.Context, c LaunchConfig) (Session, erro
 	}
 	var seed [32]byte
 	copy(seed[:], c.Key)
-	tlsConf := peer.PinnedTLS(c.TLSPin)
+	tlsConf := PinnedTLS(c.TLSPin)
 	headers := func(context.Context) (http.Header, error) {
 		h := http.Header{}
 		h.Set(c.TicketHeader, c.Ticket)

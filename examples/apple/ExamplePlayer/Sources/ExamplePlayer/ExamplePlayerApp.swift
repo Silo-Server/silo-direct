@@ -28,7 +28,7 @@ final class PlayerScreenModel: ObservableObject {
 
     func run() async {
         guard let config = ExampleConfig.fromBundle() else {
-            message = "No server configured: Info.plist needs ExampleBaseURL, ExampleToken and ExampleItem."
+            message = "No server configured: Info.plist needs ExampleBaseURL, ExampleToken, ExampleProfile and ExampleItem."
             return
         }
         let integration = Integration(config: config)
